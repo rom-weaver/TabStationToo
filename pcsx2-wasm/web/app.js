@@ -1483,6 +1483,7 @@
 
 	function onVmStateChange(prev, state) {
 		page.vmState = state;
+		applyEmbedPause();
 		stateRender();
 		renderEe();
 		statesGameChanged();
@@ -1628,7 +1629,7 @@
 	}
 
 	function checkSlowSpeed(now) {
-		if (page.slowHintShown || !page.frameSinceBoot || page.vmState !== STATE.RUNNING)
+		if (page.slowHintShown || !page.frameSinceBoot || page.vmState !== STATE.RUNNING || embedPause.applied)
 			return;
 		if (page.speed > 0 && page.speed < SLOW_SPEED) {
 			if (!page.slowSince)
@@ -3153,6 +3154,32 @@
 		}
 		await loadCardLibrary();
 		done(await openCardFile(0, file));
+	}
+
+	// The host page pauses the game while it hides the player: rom-weaver's Test page posts
+	// { source: 'rom-weaver-emulator', kind: 'visibility-pause' | 'visibility-resume' }. The latest request
+	// applies to whichever VM runs, including one that starts after it.
+	const embedPause = { wanted: false, applied: false };
+	window.addEventListener('message', onEmbedMessage);
+
+	function onEmbedMessage(e) {
+		const fromHost = EMBED && e.source === window.parent && e.origin === location.origin;
+		const kind = fromHost && e.data && e.data.source === 'rom-weaver-emulator' ? e.data.kind : null;
+		if (kind !== 'visibility-pause' && kind !== 'visibility-resume')
+			return;
+		embedPause.wanted = kind === 'visibility-pause';
+		applyEmbedPause();
+	}
+
+	function applyEmbedPause() {
+		if (page.vmState !== STATE.RUNNING) {
+			embedPause.applied = false;
+			return;
+		}
+		if (embedPause.applied === embedPause.wanted)
+			return;
+		if (window.Module.ccall('pcsx2web_set_paused', 'number', ['number'], [embedPause.wanted ? 1 : 0]) === 0)
+			embedPause.applied = embedPause.wanted;
 	}
 
 	function embedPost(msg, transfer) {

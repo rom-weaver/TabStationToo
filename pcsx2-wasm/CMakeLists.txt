@@ -88,6 +88,7 @@ list(APPEND PCSX2_WASM_EXPORTS
 	_pcsx2web_save_state
 	_pcsx2web_load_state
 	_pcsx2web_state_result
+	_pcsx2web_set_paused
 	_pcsx2web_change_disc
 	_pcsx2web_disc_change_result
 	_pcsx2web_pad_vibration

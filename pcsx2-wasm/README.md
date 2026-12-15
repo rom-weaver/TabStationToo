@@ -581,6 +581,15 @@ host page (same origin only):
 { type: 'tabstationtoo:card-saved', slot, name, bytes } // slot 0 or 1, bytes: Uint8Array of the whole card
 ```
 
+The host page pauses the game while it hides the frame, and resumes it, by posting (same origin only):
+
+```js
+{ source: 'rom-weaver-emulator', kind: 'visibility-pause' } // or kind: 'visibility-resume'
+```
+
+The page calls `pcsx2web_set_paused()`, which pauses the VM as PCSX2's own pause does: emulation and sound
+stop. A pause posted before the VM runs applies once it does.
+
 ## How the page talks to the emulator
 
 `main()` runs on a worker (`-sPROXY_TO_PTHREAD`), so the browser main thread only runs `app.js`.
@@ -593,6 +602,7 @@ It calls exports that never block (atomics and a lock-free key queue only):
 | `pcsx2web_boot_elf(name, path)` | developer runs (`?elf=`): boot the PS2 program at `path` (`/elf/<file>`) with `/bios/<name>`, no disc, fast boot; 0 if accepted, -1 otherwise |
 | `pcsx2web_set_boot_state(path)` | developer runs (`?state=`): the save state (`/states/<file>`) the next boot loads, or `""` for none; only while no VM starts or runs |
 | `pcsx2web_save_state(path)`, `pcsx2web_load_state(path)`, `pcsx2web_state_result()` | developer runs (Recorder): save the running VM's state to, or load it from, `/states/<file>` on the CPU thread; 0 if queued. The result's value, `(sequence << 1) \| ok`, changes when one finishes |
+| `pcsx2web_set_paused(paused)` | embedded pages ([Embedding](#embedding)): pause (1) or resume (0) the running VM on the CPU thread; 0 if queued, -1 when no VM runs |
 | `pcsx2web_disc_block()` | address of the disc request block the disc worker serves (`DISC-DESIGN.md` §4.1) |
 | `pcsx2web_game()` | address of the running game's details: `seq, disc CRC, ELF CRC` (u32), `serial[32]`, `title[256]` (UTF-8); `seq` is odd while they change |
 | `pcsx2web_stop()` | request shutdown |

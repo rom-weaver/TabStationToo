@@ -650,6 +650,21 @@ EMSCRIPTEN_KEEPALIVE unsigned int pcsx2web_state_result(void)
 	return s_state_result.load(std::memory_order_acquire);
 }
 
+/// Pauses (paused != 0) or resumes the running VM at the CPU thread's next pause point, as PCSX2's own
+/// pause does: emulation and sound stop until it resumes. 0 if queued, -1 when no VM runs.
+EMSCRIPTEN_KEEPALIVE int pcsx2web_set_paused(int paused)
+{
+	if (s_state.load(std::memory_order_acquire) != WEB_STATE_RUNNING)
+		return -1;
+	Host::RunOnCPUThread([paused]() {
+		// Never over a stop or reset that came first: SetPaused() would replace that state.
+		const VMState state = VMManager::GetState();
+		if (state == VMState::Running || state == VMState::Paused)
+			VMManager::SetPaused(paused != 0);
+	});
+	return 0;
+}
+
 /// Disc swap while the game runs, in two steps as on the console: "" ejects the disc (the tray opens and
 /// PCSX2 closes the old reader), then the page opens the new file in its disc worker and passes its path
 /// ("/disc/<name>") to insert it. Ejecting first means nothing reads the old disc once the worker has
