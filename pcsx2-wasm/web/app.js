@@ -1629,7 +1629,12 @@
 	}
 
 	function checkSlowSpeed(now) {
-		if (page.slowHintShown || !page.frameSinceBoot || page.vmState !== STATE.RUNNING || embedPause.applied)
+		// A paused VM keeps reporting its last speed, so slow running is timed again after the pause.
+		if (embedPause.applied) {
+			page.slowSince = 0;
+			return;
+		}
+		if (page.slowHintShown || !page.frameSinceBoot || page.vmState !== STATE.RUNNING)
 			return;
 		if (page.speed > 0 && page.speed < SLOW_SPEED) {
 			if (!page.slowSince)
