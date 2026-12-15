@@ -3118,6 +3118,7 @@
 
 	// ?card=<url> (same site, a blob: URL from a host page too; README "Embedding"): a .ps2 card image plugged into
 	// slot 1, named by ?cardname= or its address. The queued ?bios= boot waits for it, so the game finds the card.
+	// With ?embed=1 the card is the host page's (plugHostCard).
 	const urlCard = { pending: false };
 
 	async function loadCardFromUrl(param) {
@@ -3158,7 +3159,9 @@
 			return;
 		}
 		await loadCardLibrary();
-		done(await openCardFile(0, file));
+		const problem = EMBED ? await plugHostCard(file) : await openCardFile(0, file);
+		embedPost({ type: problem ? 'tabstationtoo:card-failed' : 'tabstationtoo:card-loaded' });
+		done(problem);
 	}
 
 	// Pauses the game while the host page hides the player, and resumes it after.
@@ -4288,7 +4291,7 @@
 	}
 
 	function saveCardRecord(c) {
-		if (!memcards.owner || !memcards.persistent)
+		if (!memcards.owner || !memcards.persistent || c.host)
 			return Promise.resolve();
 		return cardTx('cards', 'readwrite', (tx) => tx.objectStore('cards').put(cardRecordForDb(c)))
 			.catch((err) => pageLog(`Could not save the card ${c.name}: ${errorText(err)}`, 'warn'));
@@ -4309,10 +4312,9 @@
 	}
 
 	async function readCardBytes(id) {
-		if (!memcards.persistent) {
-			const c = cards.list.get(id);
+		const c = cards.list.get(id);
+		if (!memcards.persistent || (c && c.host))
 			return c && c.visitBytes ? c.visitBytes : null;
-		}
 		const bytes = await cardTx('bytes', 'readonly', (tx) => tx.objectStore('bytes').get(id));
 		if (!bytes)
 			return null;
@@ -4516,7 +4518,7 @@
 	}
 
 	function storeBrowserCopy(c, bytes) {
-		if (!memcards.owner || !memcards.persistent)
+		if (!memcards.owner || !memcards.persistent || c.host)
 			return Promise.resolve(true);
 		return cardTx('bytes', 'readwrite', (tx) => tx.objectStore('bytes').put(bytes, c.id)).then(() => true, (err) => {
 			pageLog(`Could not keep a copy of ${c.name} in this browser: ${errorText(err)}`, 'warn');
@@ -4768,7 +4770,7 @@
 		await coreSetCard(slot, ''); // PCSX2 has closed the file (or no VM has it open)
 		const c = cards.list.get(id);
 		const bytes = cards.fsReady ? readCardFile(id) : cards.boot[slot];
-		if (bytes && c && !memcards.persistent)
+		if (bytes && c && (!memcards.persistent || c.host))
 			c.visitBytes = bytes;
 		if (bytes && c && memcards.owner && memcards.persistent) {
 			const path = cardPath(id);
@@ -4854,8 +4856,10 @@
 		memcards.syncing = true;
 		setMemcardGuard(true);
 		cardTx('bytes', 'readwrite', (tx) => {
-			for (const { c, bytes } of copies)
-				tx.objectStore('bytes').put(bytes, c.id);
+			for (const { c, bytes } of copies) {
+				if (!c.host)
+					tx.objectStore('bytes').put(bytes, c.id);
+			}
 		}).then(() => null, (err) => err || new Error('IndexedDB failed')).then((err) => {
 			memcards.syncing = false;
 			if (err) {
@@ -4870,7 +4874,9 @@
 					pageLog(`Saved in this browser: ${copies.map((x) => x.c.name).join(', ')}.`);
 				for (const { c, bytes } of copies) {
 					writeLinked(c, bytes);
-					// The host page of ?embed=1 keeps the saves it gave (?card=) up to date from this.
+					if (!c.host)
+						continue;
+					c.visitBytes = bytes;
 					const copy = bytes.slice();
 					embedPost({ type: 'tabstationtoo:card-saved', slot: slotOf(c.id), name: c.name, bytes: copy }, [copy.buffer]);
 				}
@@ -5055,6 +5061,26 @@
 			return isQuotaError(err) ? CARD_COPY.noRoom : CARD_COPY.saveFailed;
 		}
 		return (await plugCard(slot, c.id)) || '';
+	}
+
+	// The ?card= card of ?embed=1, in slot 1 in place of any card plugged there: kept in memory, never in the card
+	// library, and each copy goes to the host page instead (tabstationtoo:card-saved), which keeps it.
+	async function plugHostCard(file) {
+		if (file.size !== CARD_BYTES)
+			return CARD_COPY.notCard;
+		let bytes;
+		try {
+			bytes = new Uint8Array(await file.arrayBuffer());
+		} catch (err) {
+			pageLog(`Could not read ${file.name}: ${errorText(err)}`, 'warn');
+			return CARD_COPY.unreadable;
+		}
+		if (cards.slots[0])
+			await unplugCard(0);
+		const c = { id: newCardId(), name: freeCardName(file.name.replace(/\.ps2$/i, '')), created: Date.now(), used: Date.now(),
+			handle: null, file: null, host: true, visitBytes: bytes };
+		cards.list.set(c.id, c);
+		return (await plugCard(0, c.id)) || '';
 	}
 
 	// Save a copy to disk: a save dialog where the browser has one, otherwise a download. Resolves to true when

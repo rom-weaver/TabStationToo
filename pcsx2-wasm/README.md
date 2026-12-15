@@ -571,14 +571,15 @@ cross-origin isolated too, and the frame needs `allow="autoplay; fullscreen; gam
 | `?embed=1` | Inside a frame only: shows the picture alone, as large as fits the frame (`embed.css`), with the slate's messages over it, and posts card copies to the host page (below) |
 | `?disc=<url>` | As in [Automated runs](#automated-runs); a `blob:` URL that the host page made works too |
 | `?discname=<name>` | The disc's file name, for an address without one (a `blob:` URL), so `.chd`, `.cso`, `.zso` and `.gz` images are recognised by their extension |
-| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site, a `blob:` URL too, plugged into slot 1 and kept in the card library; the queued boot waits for it |
-| `?cardname=<name>` | The card's name in the library, for an address without a file name |
+| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site, a `blob:` URL too, plugged into slot 1; the queued boot waits for it. It is kept in the card library, or with `?embed=1` in memory only, for the host page to keep |
+| `?cardname=<name>` | The card's name, for an address without a file name |
 
-Each time the page copies a card to IndexedDB after the game wrote to it, an embedded page posts the card to its
-host page (same origin only):
+An embedded page posts to its host page (same origin only) whether the `?card=` card is plugged in, and the whole
+card each time the game has written to it:
 
 ```js
-{ type: 'tabstationtoo:card-saved', slot, name, bytes } // slot 0 or 1, bytes: Uint8Array of the whole card
+{ type: 'tabstationtoo:card-loaded' } // or type: 'tabstationtoo:card-failed'
+{ type: 'tabstationtoo:card-saved', slot, name, bytes } // slot 0, bytes: Uint8Array of the whole card
 ```
 
 The host page pauses the game while it hides the frame, and resumes it after. It posts these
