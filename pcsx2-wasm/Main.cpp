@@ -650,8 +650,8 @@ EMSCRIPTEN_KEEPALIVE unsigned int pcsx2web_state_result(void)
 	return s_state_result.load(std::memory_order_acquire);
 }
 
-/// Pauses (paused != 0) or resumes the running VM at the CPU thread's next pause point, as PCSX2's own
-/// pause does: emulation and sound stop until it resumes. 0 if queued, -1 when no VM runs.
+/// Pauses (paused != 0) or resumes the running VM at the CPU thread's next pause point.
+/// Emulation and sound stop as with PCSX2's own pause. 0 if queued, -1 when no VM runs.
 EMSCRIPTEN_KEEPALIVE int pcsx2web_set_paused(int paused)
 {
 	if (s_state.load(std::memory_order_acquire) != WEB_STATE_RUNNING)

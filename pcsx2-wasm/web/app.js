@@ -1629,7 +1629,7 @@
 	}
 
 	function checkSlowSpeed(now) {
-		// A paused VM keeps reporting its last speed, so slow running is timed again after the pause.
+		// A paused VM keeps its last speed, so time slow running again after the pause.
 		if (embedPause.applied) {
 			page.slowSince = 0;
 			return;
@@ -3161,9 +3161,8 @@
 		done(await openCardFile(0, file));
 	}
 
-	// The host page pauses the game while it hides the player: rom-weaver's Test page posts
-	// { source: 'rom-weaver-emulator', kind: 'visibility-pause' | 'visibility-resume' }. The latest request
-	// applies to whichever VM runs, including one that starts after it.
+	// Pauses the game while the host page hides the player, and resumes it after.
+	// The latest request applies to whichever VM runs, including one that starts later.
 	const embedPause = { wanted: false, applied: false };
 	window.addEventListener('message', onEmbedMessage);
 

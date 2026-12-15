@@ -581,14 +581,15 @@ host page (same origin only):
 { type: 'tabstationtoo:card-saved', slot, name, bytes } // slot 0 or 1, bytes: Uint8Array of the whole card
 ```
 
-The host page pauses the game while it hides the frame, and resumes it, by posting (same origin only):
+The host page pauses the game while it hides the frame, and resumes it after. It posts these
+messages (same origin only):
 
 ```js
 { source: 'rom-weaver-emulator', kind: 'visibility-pause' } // or kind: 'visibility-resume'
 ```
 
-The page calls `pcsx2web_set_paused()`, which pauses the VM as PCSX2's own pause does: emulation and sound
-stop. A pause posted before the VM runs applies once it does.
+The page calls `pcsx2web_set_paused()`, which pauses the VM as PCSX2's own pause does. Emulation and
+sound stop. A pause posted before the VM runs applies once it does.
 
 ## How the page talks to the emulator
 
