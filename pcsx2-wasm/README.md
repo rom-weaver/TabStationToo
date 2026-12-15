@@ -561,6 +561,26 @@ To try a deploy by hand, serve `_site` like GitHub Pages and open it in a browse
 python3 tools/wasm/serve.py --no-isolation --max-age 600 --port 8090 _site
 ```
 
+## Embedding
+
+A page of the same site can show the player in an `<iframe>` and draw its own controls. The host page must be
+cross-origin isolated too, and the frame needs `allow="autoplay; fullscreen; gamepad"`.
+
+| Query | Effect |
+| --- | --- |
+| `?embed=1` | Inside a frame only: shows the picture alone, as large as fits the frame (`embed.css`), with the slate's messages over it, and posts card copies to the host page (below) |
+| `?disc=<url>` | As in [Automated runs](#automated-runs); a `blob:` URL that the host page made works too |
+| `?discname=<name>` | The disc's file name, for an address without one (a `blob:` URL), so `.chd`, `.cso`, `.zso` and `.gz` images are recognised by their extension |
+| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site, a `blob:` URL too, plugged into slot 1 and kept in the card library; the queued boot waits for it |
+| `?cardname=<name>` | The card's name in the library, for an address without a file name |
+
+Each time the page copies a card to IndexedDB after the game wrote to it, an embedded page posts the card to its
+host page (same origin only):
+
+```js
+{ type: 'tabstationtoo:card-saved', slot, name, bytes } // slot 0 or 1, bytes: Uint8Array of the whole card
+```
+
 ## How the page talks to the emulator
 
 `main()` runs on a worker (`-sPROXY_TO_PTHREAD`), so the browser main thread only runs `app.js`.

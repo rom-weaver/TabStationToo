@@ -128,6 +128,10 @@
 
 	const params = new URLSearchParams(location.search);
 	const MIRROR_CONSOLE = params.get('console') === '1';
+	// ?embed=1 inside a frame of the same site (README "Embedding"): only the picture, for a host page that draws
+	// its own controls (style.css "embed"), and the card copies are posted to that page (embedPost).
+	const EMBED = params.get('embed') === '1' && window.parent !== window;
+	document.documentElement.toggleAttribute('data-embed', EMBED);
 	// The Graphics menu's stored choice, read once: the runtime takes it when it starts.
 	const RENDERER_CHOICE = (() => {
 		try {
@@ -1503,7 +1507,7 @@
 	}
 
 	function canBoot() {
-		return page.phase === 'ready' && !!page.bios && !!page.writtenBiosName && !page.biosReading && discBootable() && !devElf.pending && !devState.pending &&
+		return page.phase === 'ready' && !!page.bios && !!page.writtenBiosName && !page.biosReading && discBootable() && !devElf.pending && !devState.pending && !urlCard.pending &&
 			(page.vmState === STATE.WAITING || page.vmState === STATE.STOPPED || page.vmState === STATE.FAILED);
 	}
 
@@ -2662,6 +2666,20 @@
 		return path;
 	}
 
+	// The name of a ?disc= disc: ?discname= for an address without a file name (a blob: URL from a host page), so a
+	// compressed image is still recognised by its extension; otherwise the address's last part.
+	function discUrlName(url) {
+		const named = params.get('discname');
+		if (named)
+			return named;
+		const base = url.pathname.split('/').pop() || '';
+		try {
+			return decodeURIComponent(base);
+		} catch {
+			return base; // keep it encoded
+		}
+	}
+
 	async function loadDiscFromUrl(param) {
 		let url;
 		try {
@@ -2678,12 +2696,7 @@
 			discError(DISC_COPY.otherOrigin);
 			return;
 		}
-		let base = url.pathname.split('/').pop() || '';
-		try {
-			base = decodeURIComponent(base);
-		} catch {
-			// keep it encoded
-		}
+		const base = discUrlName(url);
 		let bytes;
 		let size = 0;
 		// Until this answers, a queued boot waits for the disc: a server that never answers must not hold it.
@@ -3096,6 +3109,56 @@
 	// instead of a disc or the BIOS menu, with the ?bios= BIOS. The queued ?bios= boot waits for it.
 	const ELF_DIR = '/elf';
 	const devElf = { pending: false, name: null, bytes: null };
+
+	// ?card=<url> (same site, a blob: URL from a host page too; README "Embedding"): a .ps2 card image plugged into
+	// slot 1, named by ?cardname= or its address. The queued ?bios= boot waits for it, so the game finds the card.
+	const urlCard = { pending: false };
+
+	async function loadCardFromUrl(param) {
+		if (!param)
+			return;
+		const done = (problem) => {
+			if (problem)
+				pageLog(`?card=: ${problem}`, 'warn');
+			urlCard.pending = false;
+			render();
+			maybeAutoBoot();
+		};
+		let url;
+		try {
+			url = new URL(param, location.href);
+		} catch {
+			done(`${param} is not a valid address`);
+			return;
+		}
+		if (url.origin !== location.origin) {
+			done('the card must come from this site');
+			return;
+		}
+		let file;
+		try {
+			const res = await fetch(url.href, { cache: 'no-store' });
+			if (!res.ok)
+				throw httpError(res.status, res.statusText, url.pathname);
+			let name = params.get('cardname') || url.pathname.split('/').pop() || 'card.ps2';
+			try {
+				name = decodeURIComponent(name);
+			} catch {
+				// keep it encoded
+			}
+			file = new File([await res.blob()], name);
+		} catch (err) {
+			done(`could not fetch the card: ${errorText(err)}`);
+			return;
+		}
+		await loadCardLibrary();
+		done(await openCardFile(0, file));
+	}
+
+	function embedPost(msg, transfer) {
+		if (EMBED)
+			window.parent.postMessage(msg, location.origin, transfer || []);
+	}
 
 	async function loadElfFromUrl(param) {
 		const fail = (text, detail) => {
@@ -4774,8 +4837,12 @@
 				memcards.retryAt = 0;
 				if (copies.length)
 					pageLog(`Saved in this browser: ${copies.map((x) => x.c.name).join(', ')}.`);
-				for (const { c, bytes } of copies)
+				for (const { c, bytes } of copies) {
 					writeLinked(c, bytes);
+					// The host page of ?embed=1 keeps the saves it gave (?card=) up to date from this.
+					const copy = bytes.slice();
+					embedPost({ type: 'tabstationtoo:card-saved', slot: slotOf(c.id), name: c.name, bytes: copy }, [copy.buffer]);
+				}
 				if (memcards.visitOnly) {
 					memcards.visitOnly = false; // kept again: the card line says so
 					render();
@@ -11271,9 +11338,11 @@
 		const discParam = params.get('disc');
 		const elfParam = params.get('elf');
 		const stateParam = params.get('state');
+		const cardParam = params.get('card');
 		disc.urlPending = !!discParam; // a queued ?bios= boot waits for the ?disc= check
 		devElf.pending = !!elfParam; // and for the ?elf= download
 		devState.pending = !!stateParam; // and for the ?state= download
+		urlCard.pending = !!cardParam; // and for the ?card= card
 		// Touch-only devices: the download waits for a BIOS.
 		if (!touchOnlyQuery.matches || biosParam)
 			ensureRuntime();
@@ -11291,6 +11360,7 @@
 			loadElfFromUrl(elfParam);
 		if (stateParam)
 			loadStateFromUrl(stateParam);
+		loadCardFromUrl(cardParam); // nothing without ?card=
 	}
 
 	main();

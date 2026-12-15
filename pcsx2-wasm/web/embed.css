@@ -1,0 +1,37 @@
+/* ?embed=1 in a frame of the same site (README "Embedding"): only the picture, as large as fits the frame; the
+   host page draws its own controls. The slate still shows the page's messages over the picture. Loaded last. */
+
+html[data-embed] body {
+  min-height: 0;
+  background: #000;
+}
+
+html[data-embed] :is(.marquee, .tv, .sill, .transport, .drawer, .pads, .credits) {
+  display: none !important;
+}
+
+html[data-embed] .room {
+  height: 100vh;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+html[data-embed] .theatre {
+  padding: 0;
+  grid-template-rows: minmax(0, 1fr);
+  background: #000;
+}
+
+html[data-embed] .stage-box {
+  padding: 0;
+}
+
+html[data-embed] .theatre :is(.screen, .slate) {
+  width: min(100cqw, calc(100cqh * 4 / 3));
+  translate: none;
+  border-radius: 0;
+}
+
+html[data-embed] .screen {
+  outline: none;
+}
