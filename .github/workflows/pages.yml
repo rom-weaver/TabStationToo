@@ -4,12 +4,15 @@
 # Runs on pushes to wasm and by hand (workflow_dispatch), only in TabStationToo/TabStationToo and
 # only for wasm: never on forks, and never on master, which mirrors PCSX2.
 # pcsx2-wasm/README.md ("Deploying") explains it.
+#
+# In rom-weaver/TabStationToo it builds rom-weaver-embed instead, and the release job publishes the
+# emulator files as a prerelease, which rom-weaver's vendor/tabstationtoo.lock.json pins.
 
 name: Pages
 
 on:
   push:
-    branches: [wasm]
+    branches: [wasm, rom-weaver-embed]
     paths-ignore:
       - "**/*.md"
       - "docs/**"
@@ -30,7 +33,9 @@ defaults:
 jobs:
   build:
     name: Build and test
-    if: github.repository == 'TabStationToo/TabStationToo' && github.ref == 'refs/heads/wasm'
+    if: >-
+      (github.repository == 'TabStationToo/TabStationToo' && github.ref == 'refs/heads/wasm') ||
+      (github.repository == 'rom-weaver/TabStationToo' && github.ref == 'refs/heads/rom-weaver-embed')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -142,6 +147,18 @@ jobs:
         with:
           path: _site
 
+      - name: Upload the emulator files
+        if: github.repository == 'rom-weaver/TabStationToo'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulator-files
+          if-no-files-found: error
+          path: |
+            _site/pcsx2-wasm.js
+            _site/pcsx2-wasm.wasm
+            _site/pcsx2-wasm.data
+            _site/game-titles.tsv
+
   deploy-pages:
     name: Deploy to GitHub Pages
     needs: build
@@ -163,3 +180,34 @@ jobs:
         id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
+  release:
+    name: Publish the emulator files for rom-weaver
+    needs: build
+    if: github.repository == 'rom-weaver/TabStationToo' && github.ref == 'refs/heads/rom-weaver-embed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download the emulator files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulator-files
+          path: emulator-files
+
+      # One prerelease per commit; a rerun keeps the release that exists.
+      - name: Publish a prerelease
+        working-directory: emulator-files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="rom-weaver-embed-${GITHUB_SHA::7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$tag exists already."
+            exit 0
+          fi
+          sha256sum pcsx2-wasm.js pcsx2-wasm.wasm pcsx2-wasm.data game-titles.tsv | tee SHA256SUMS
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "rom-weaver embed build ${GITHUB_SHA::7}" \
+            --notes "Emulator files built by the Pages workflow from ${GITHUB_SHA::7} on rom-weaver-embed, with Emscripten $EMSCRIPTEN_VERSION." \
+            pcsx2-wasm.js pcsx2-wasm.wasm pcsx2-wasm.data game-titles.tsv SHA256SUMS
