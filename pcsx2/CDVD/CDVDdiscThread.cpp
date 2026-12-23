@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <thread>
 
@@ -39,7 +40,9 @@ static std::atomic<bool> cdvd_is_open;
 #define CACHE_SIZE 12
 
 static constexpr u32 CacheSize = 1U << CACHE_SIZE;
-static SectorInfo Cache[CacheSize];
+// 147 MB, so it is only allocated once a disc drive is read. Browsers have no drives, and wasm
+// clears static memory at startup, which would put every page of it in use.
+static std::unique_ptr<SectorInfo[]> Cache;
 
 static u32 cdvdSectorHash(u32 lsn)
 {
@@ -92,6 +95,9 @@ static bool cdvdCacheFetch(u32 lsn, u8* data)
 static void cdvdCacheReset()
 {
 	std::lock_guard<std::mutex> guard(s_cache_lock);
+	if (!Cache)
+		Cache = std::make_unique_for_overwrite<SectorInfo[]>(CacheSize);
+
 	for (u32 i = 0; i < CacheSize; i++)
 	{
 		Cache[i].lsn = std::numeric_limits<u32>::max();
@@ -251,13 +257,13 @@ static void cdvdThread()
 
 void cdvdStartThread()
 {
+	cdvdCacheReset(); // allocates the cache, so it comes before the thread that fills it
+
 	if (cdvd_is_open == false)
 	{
 		cdvd_is_open = true;
 		s_thread = std::thread(cdvdThread);
 	}
-
-	cdvdCacheReset();
 }
 
 void cdvdStopThread()

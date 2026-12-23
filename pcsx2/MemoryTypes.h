@@ -7,8 +7,12 @@
 namespace Ps2MemSize
 {
 	static constexpr u32 MainRam = _32mb;      // 32 MB main memory.
+#ifdef ARCH_WASM
+	static constexpr u32 ExtraRam = 0;         // No devkit memory: clearing it would use 96 MB in every tab.
+#else
 	static constexpr u32 ExtraRam = _1mb * 96; // 32+96 MB devkit memory.
-	static constexpr u32 TotalRam = _1mb * 128;// 128 MB total memory.
+#endif
+	static constexpr u32 TotalRam = MainRam + ExtraRam; // 128 MB total memory (32 MB on wasm).
 	static constexpr u32 Rom = _1mb * 4;       // 4 MB main rom
 	static constexpr u32 Rom1 = _1mb * 4;      // DVD player
 	static constexpr u32 Rom2 = _1mb * 4;      // Chinese rom extension
