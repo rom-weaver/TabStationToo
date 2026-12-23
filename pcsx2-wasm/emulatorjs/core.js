@@ -244,7 +244,7 @@
 			const FS = M.FS;
 			const game = args[args.length - 1];
 			const ejs = window.EJS_emulator;
-			const bios = decodeURIComponent(new URL(ejs.config.biosUrl, location.href).pathname.split('/').pop());
+			const bios = decodeURIComponent(new URL(ejs.config.biosUrl, document.baseURI).pathname.split('/').pop());
 			if (!FS.analyzePath('/bios').exists)
 				FS.mkdir('/bios');
 			FS.writeFile(`/bios/${BIOS_NAME}`, FS.readFile(`/${bios}`));
@@ -340,7 +340,7 @@
 		};
 
 		const mainUrl = URL.createObjectURL(new Blob([TST_FILES.main], { type: 'text/javascript' }));
-		const systemUrl = new URL(`${window.EJS_pathtodata}cores/tabstationtoo-system.data`, location.href).href;
+		const systemUrl = new URL(`${window.EJS_pathtodata}cores/tabstationtoo-system.data`, document.baseURI).href;
 		M = window.Module = {
 			...options,
 			// PCSX2's main() starts its threads and waits for a boot; EmulatorJS's callMain() is that boot.
