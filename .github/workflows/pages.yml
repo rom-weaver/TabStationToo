@@ -6,13 +6,14 @@
 # pcsx2-wasm/README.md ("Deploying") explains it.
 #
 # In rom-weaver/TabStationToo it builds rom-weaver-embed instead, and the release job publishes the
-# emulator files as a prerelease, which rom-weaver's vendor/tabstationtoo.lock.json pins.
+# emulator files as a prerelease. On emulatorjs-core the prerelease holds the EmulatorJS core instead
+# (pcsx2-wasm/emulatorjs), which rom-weaver's vendor/emulatorjs.lock.json pins.
 
 name: Pages
 
 on:
   push:
-    branches: [wasm, rom-weaver-embed]
+    branches: [wasm, rom-weaver-embed, emulatorjs-core]
     paths-ignore:
       - "**/*.md"
       - "docs/**"
@@ -35,7 +36,8 @@ jobs:
     name: Build and test
     if: >-
       (github.repository == 'TabStationToo/TabStationToo' && github.ref == 'refs/heads/wasm') ||
-      (github.repository == 'rom-weaver/TabStationToo' && github.ref == 'refs/heads/rom-weaver-embed')
+      (github.repository == 'rom-weaver/TabStationToo' &&
+        (github.ref == 'refs/heads/rom-weaver-embed' || github.ref == 'refs/heads/emulatorjs-core'))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -211,3 +213,44 @@ jobs:
             --title "rom-weaver embed build ${GITHUB_SHA::7}" \
             --notes "Emulator files built by the Pages workflow from ${GITHUB_SHA::7} on rom-weaver-embed, with Emscripten $EMSCRIPTEN_VERSION." \
             pcsx2-wasm.js pcsx2-wasm.wasm pcsx2-wasm.data game-titles.tsv SHA256SUMS
+
+  release-core:
+    name: Publish the EmulatorJS core for rom-weaver
+    needs: build
+    if: github.repository == 'rom-weaver/TabStationToo' && github.ref == 'refs/heads/emulatorjs-core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the emulator files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulator-files
+          path: emulator-files
+
+      - name: Pack the core
+        run: node pcsx2-wasm/emulatorjs/pack.mjs --build emulator-files --web pcsx2-wasm/web --out core
+
+      # One prerelease per commit; a rerun keeps the release that exists.
+      - name: Publish a prerelease
+        working-directory: core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="emulatorjs-core-${GITHUB_SHA::7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$tag exists already."
+            exit 0
+          fi
+          mv reports/tabstationtoo.json tabstationtoo.json
+          sha256sum tabstationtoo* | tee SHA256SUMS
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "EmulatorJS core ${GITHUB_SHA::7}" \
+            --notes "PCSX2 as an EmulatorJS 4.2.3 core, built by the Pages workflow from ${GITHUB_SHA::7} on emulatorjs-core, with Emscripten $EMSCRIPTEN_VERSION." \
+            tabstationtoo* SHA256SUMS
