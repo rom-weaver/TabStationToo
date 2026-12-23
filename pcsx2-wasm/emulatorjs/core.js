@@ -162,7 +162,7 @@
 						done(data);
 					}
 				};
-				disc.worker.onerror = (e) => log(`disc reader: ${e.message}`);
+				disc.worker.onerror = (e) => fail(new Error(`The disc reader stopped: ${e.message}`));
 				const attached = await discCall({ type: 'attach', memory, block: M._pcsx2web_disc_block() >>> 0 });
 				if (!attached.ok)
 					throw new Error(`disc reader: ${attached.error && attached.error.message}`);
@@ -359,6 +359,7 @@
 				M.cwrap = (name) => shims[name] || nothing;
 				M.callMain = (args) => {
 					hideUnsupported();
+					canvas.style.objectFit = 'contain'; // a phone's player is taller than the picture
 					startAudio();
 					drawLoop();
 					followCanvasSize();
