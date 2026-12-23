@@ -37,6 +37,7 @@
 
 #include "Common.h"
 #include "Counters.h"
+#include "GS.h"
 #include "wasm/PerfCounters.h"
 #include "R5900OpcodeTables.h"
 #include "vtlb.h"
@@ -397,7 +398,7 @@ namespace
 	// A site is a taken backward branch whose loop [target, branch + 4] has at most 32 words of register ALU ops,
 	// loads, branches and jumps (BlockCompiler::AddSpinSite()). At the site, SpinTry() runs one iteration on the
 	// interpreter (intJitExecOne()), checked instruction by instruction: ALU ops, conditional branches on GPRs and
-	// aligned loads of main RAM or the scratchpad only. If it changed nothing, the site remembers the registers it
+	// aligned loads of main RAM, the scratchpad or GS_CSR (4 or 8 bytes) only. If it changed nothing, the site remembers the registers it
 	// started from and the values it loaded: the same registers and the same values make the same iteration, so the
 	// next time it skips without running it.
 	//
@@ -575,8 +576,29 @@ namespace
 		return reinterpret_cast<const u32*>(vmv.assumePtr(pc));
 	}
 
-	// Reads what the load `w` reads with the current registers, if that is aligned main RAM or scratchpad (no
-	// handler, no exception).
+	// The host memory an access of `size` bytes at `addr` reads, if it is main RAM, scratchpad or, for a load of 4
+	// or 8 bytes, GS_CSR (a plain read, which like memory changes only in event tests); nullptr otherwise.
+	const void* SpinHost(u32 addr, u32 size, bool is_load)
+	{
+		const VTLBVirtual vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
+		if (vmv.isHandler(addr))
+		{
+			if (!is_load || size < 4 || vmv.assumeHandlerGetPAddr(addr) != GS_CSR)
+				return nullptr;
+			// An unmapped page keeps its virtual address as the physical one, so the handler must be the GS's too.
+			if (vmv.assumeHandlerGetID() != vtlbdata.pmap[GS_CSR >> VTLB_PAGE_BITS].assumeHandler())
+				return nullptr;
+			return PS2GS_BASE(GS_CSR);
+		}
+		const uptr host = vmv.assumePtr(addr);
+		const uptr main = reinterpret_cast<uptr>(eeMem->Main), scratch = reinterpret_cast<uptr>(eeMem->Scratch);
+		if ((host - main) >= Ps2MemSize::MainRam && (host - scratch) >= Ps2MemSize::Scratch)
+			return nullptr;
+		return reinterpret_cast<const void*>(host);
+	}
+
+	// Reads what the load or store `w` addresses with the current registers, if that is aligned and SpinHost() has it
+	// (no other handler, no exception).
 	bool SpinRead(const SpinWord& w, SpinLoad* load)
 	{
 		load->addr = cpuRegs.GPR.r[(w.code >> 21) & 31].UL[0] + static_cast<s16>(w.code & 0xffff);
@@ -601,30 +623,22 @@ namespace
 		}
 		if (load->addr & (load->size - 1))
 			return false;
-		const VTLBVirtual vmv = vtlbdata.vmap[load->addr >> VTLB_PAGE_BITS];
-		if (vmv.isHandler(load->addr))
-			return false;
-		const uptr host = vmv.assumePtr(load->addr);
-		const uptr main = reinterpret_cast<uptr>(eeMem->Main), scratch = reinterpret_cast<uptr>(eeMem->Scratch);
-		if ((host - main) >= Ps2MemSize::MainRam && (host - scratch) >= Ps2MemSize::Scratch)
+		const void* host = SpinHost(load->addr, load->size, SpinClassOf(w.kind) == SpinClass::Load);
+		if (!host)
 			return false;
 		load->value = 0;
-		std::memcpy(&load->value, reinterpret_cast<const void*>(host), load->size);
+		std::memcpy(&load->value, host, load->size);
 		return true;
 	}
 
 	// The same address still reads the same value.
 	bool SpinSame(const SpinLoad& l)
 	{
-		const VTLBVirtual vmv = vtlbdata.vmap[l.addr >> VTLB_PAGE_BITS];
-		if (vmv.isHandler(l.addr))
-			return false;
-		const uptr host = vmv.assumePtr(l.addr);
-		const uptr main = reinterpret_cast<uptr>(eeMem->Main), scratch = reinterpret_cast<uptr>(eeMem->Scratch);
-		if ((host - main) >= Ps2MemSize::MainRam && (host - scratch) >= Ps2MemSize::Scratch)
+		const void* host = SpinHost(l.addr, l.size, true);
+		if (!host)
 			return false;
 		u64 v = 0;
-		std::memcpy(&v, reinterpret_cast<const void*>(host), l.size);
+		std::memcpy(&v, host, l.size);
 		return v == l.value;
 	}
 
