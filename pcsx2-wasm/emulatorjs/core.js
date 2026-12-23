@@ -348,6 +348,7 @@
 			canvas: undefined,
 			callbacks: options.callbacks,
 			tstFramePort: onFramePort,
+			tstGpuMode: ({ hw, reason }) => log(`Renderer: ${hw ? 'hardware' : 'software'}${reason ? ` (${reason})` : ''}`),
 			tstGpuFallback: (reason) => log(`WebGPU fallback: ${reason}`),
 			print: (text) => log(text),
 			printErr: (text) => log(text),
