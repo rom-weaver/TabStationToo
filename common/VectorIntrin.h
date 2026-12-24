@@ -37,6 +37,10 @@
 #include <smmintrin.h>
 #include <immintrin.h>
 
+#ifdef ARCH_WASM
+#include "common/Emscripten/WasmSSE.h"
+#endif
+
 #elif defined(ARCH_ARM64)
 #include <arm_neon.h>
 #endif

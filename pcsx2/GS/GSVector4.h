@@ -813,7 +813,11 @@ public:
 
 	__forceinline GSVector4i f64toi32(bool truncate = true) const
 	{
+#ifdef ARCH_WASM
+		return GSVector4i(truncate ? WasmSSE::cvttpd_epi32(_mm_castps_pd(m)) : WasmSSE::cvtpd_epi32(_mm_castps_pd(m)));
+#else
 		return GSVector4i(truncate ? _mm_cvttpd_epi32(_mm_castps_pd(m)) : _mm_cvtpd_epi32(_mm_castps_pd(m)));
+#endif
 	}
 
 	// clang-format off

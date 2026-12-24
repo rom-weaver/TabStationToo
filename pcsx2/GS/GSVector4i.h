@@ -972,7 +972,11 @@ public:
 
 	__forceinline GSVector4i mul16hrs(const GSVector4i& v) const
 	{
+#ifdef ARCH_WASM
+		return GSVector4i(WasmSSE::mulhrs_epi16(m, v.m));
+#else
 		return GSVector4i(_mm_mulhrs_epi16(m, v.m));
+#endif
 	}
 
 	GSVector4i madd(const GSVector4i& v) const
