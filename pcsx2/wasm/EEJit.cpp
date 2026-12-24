@@ -4345,6 +4345,16 @@ namespace
 		bool deferred = false;
 	};
 
+	// Adds EmitLookup()'s function after the blocks. Only linked exits (Leave()) call it.
+	void AddLookup(WasmJit::Module& m, u32 type_v_i)
+	{
+		if (!s_link)
+			return;
+		const u32 lookup = m.add_function(type_v_i, EmitLookup(type_v_i));
+		if (EEJit::g_stats)
+			m.name_function(lookup, "ee_lookup");
+	}
+
 	// Builds the module of entry, its neighbours in the same page and the warm entries of any page (JitHeat.h). From
 	// memory and the JIT's state (snap null, on the EE thread), or from a snapshot (on the code generation thread).
 	bool BuildGroup(u32 entry, const CodeSnapshot* snap, GroupBuild* out)
@@ -4472,9 +4482,7 @@ namespace
 				m.name_function(index, name);
 			}
 		}
-		const u32 lookup = m.add_function(t_v_i, EmitLookup(t_v_i));
-		if (EEJit::g_stats)
-			m.name_function(lookup, "ee_lookup");
+		AddLookup(m, t_v_i);
 		for (const auto& bc : blocks)
 			out->cmp_descs.push_back(std::move(bc->m_cmp_desc));
 		blocks.clear();
