@@ -1123,6 +1123,7 @@ set(pcsx2wasmHeaders
 	wasm/VU1JitHooks.h
 	wasm/VU1JitLockstep.h
 	wasm/WasmEmitter.h
+	wasm/WasmOffsets.h
 	wasm/WasmJitRuntime.h
 	)
 
@@ -1132,6 +1133,7 @@ set(pcsx2wasmHeaders
 	wasm/IopJit.h
 	wasm/RegCache.h
 	wasm/WasmEmitter.h
+	wasm/WasmOffsets.h
 	wasm/WasmJitRuntime.h
 	)
 

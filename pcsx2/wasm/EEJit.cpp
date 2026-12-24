@@ -25,7 +25,9 @@
 //   them. After such a call, a changed PC (an exception) leaves the block.
 // - Dispatch: a block that ends goes on to the next one itself (Leave()): a tail call to the target's function when
 //   it is in the same module, else a lookup of the dispatcher's cache in wasm, so that the C++ dispatcher (Execute())
-//   only runs for compiles, invalidations and the straight-line event test. -eejit-link 0 turns that off.
+//   only runs for compiles, invalidations and the straight-line event test. Where the engine cannot run tail calls
+//   (JavaScriptCore), each module has a dispatcher of its own that its blocks return to (EmitRunFunction()), and the
+//   C++ one runs when the next block is in another module. -eejit-link 0 turns linking off, 2 forces that loop.
 // - Registers: the low doublewords of the GPRs, HI and LO that a block uses live in wasm locals (RegCache.h), loaded
 //   on first use and written back to cpuRegs before every call into C++ (interpreter functions, slow paths of
 //   memory accesses, which may raise an exception or longjmp out, the branch end and event test) and at every exit;
@@ -55,6 +57,8 @@
 #include "common/Threading.h"
 #include "common/Timer.h"
 
+#include <wasm_simd128.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -77,7 +81,7 @@ using namespace vtlb_private;
 namespace EEJit
 {
 	int g_mode = 1;
-	bool g_link = true;
+	int g_link = 1;
 	bool g_trace = false;
 	u32 g_trace_shift = 16;
 	u64 g_trace_from = ~0ull, g_trace_to = 0;
@@ -142,6 +146,7 @@ namespace
 	constexpr size_t kMaxGroups = 6000; // about 20 KB each in V8; flush everything beyond
 
 	using BlockFn = int (*)();
+	using RunFn = int (*)(int);
 	constexpr u32 kAnyPc = 1; // Leave(): an exit to whatever cpuRegs.pc is
 
 	// Each module's first functions: the branch end and the branch test's condition (EmitBranchEndFunction() and
@@ -156,16 +161,32 @@ namespace
 		std::unique_ptr<u32[]> checked; // per block: the page generation its code was last compared at
 		std::vector<std::unique_ptr<u32[]>> cmp_descs; // the blocks' CompareCode() descriptors
 		std::vector<int> slots;
+		int run_slot = 0; // LinkMode::Loop: the table slot of the module's EmitRunFunction()
 		int live = 0;
 	};
 
-	// Compiled blocks by guest PC: s_pages[pc >> 12][(pc >> 2) & 1023] is a table slot, 0 when not compiled.
+	// How a block that ends reaches the next one (Leave()).
+	enum class LinkMode
+	{
+		None, // back to the C++ dispatcher
+		Tail, // tail calls
+		Loop, // back to its module's own dispatcher (EmitRunFunction()), for engines without usable tail calls
+	};
+
+	// LinkMode::Loop: a block returns 0 or 1 as in the other modes, or kGoTo + the index of the module's block to run
+	// next. s_pages then holds the module's run_slot and the block's index in it.
+	constexpr u32 kGoTo = 2;
+	constexpr u32 kIndexBits = 6;
+	static_assert(kMaxModuleBlocks <= (1u << kIndexBits));
+
+	// Compiled blocks by guest PC: s_pages[pc >> 12][(pc >> 2) & 1023] is a table slot (LinkMode::Loop: with a block
+	// index, above), 0 when not compiled.
 	int* s_pages[1u << 20];
 	std::unordered_map<int, Group*> s_slot_group;
 	std::vector<std::unique_ptr<Group>> s_groups;
 	std::vector<u32> s_warm; // entries that ran JitHeat::ee.batch times, compiled with the next module, oldest first
 	bool s_flush_requested = false;
-	bool s_link = false; // block linking (tail calls): set by Execute() when the engine has them
+	LinkMode s_link = LinkMode::None; // set by Execute()
 	bool s_failed = false;
 	uptr s_vmap_base = 0;
 
@@ -213,7 +234,16 @@ namespace
 	void CompareCode(u32* desc)
 	{
 		const u32* host = reinterpret_cast<const u32*>(static_cast<uptr>(desc[0]));
-		desc[2] = std::memcmp(host, &desc[3], desc[1] * 4) != 0;
+		const u32* code = &desc[3];
+		u32 n = desc[1];
+		// Every block that runs is compared once a vsync (CodeWrites::NoteAll()). memcmp() goes word by word.
+		v128_t diff = wasm_i64x2_const_splat(0);
+		for (; n >= 4; n -= 4, host += 4, code += 4)
+			diff = wasm_v128_or(diff, wasm_v128_xor(wasm_v128_load(host), wasm_v128_load(code)));
+		u32 rest = 0;
+		for (; n; n--)
+			rest |= *host++ ^ *code++;
+		desc[2] = rest != 0 || wasm_v128_any_true(diff);
 	}
 
 	template <typename F>
@@ -1400,6 +1430,8 @@ namespace
 			, m_fn(0)
 			, m_regs(m_fn, ValType::I64, kNumRegs, &RegAddr)
 		{
+			if (WasmJit::IsJavaScriptCore())
+				m_fn.set_const_address(&WasmJit::ConstantAddress);
 			m_a = m_fn.local(ValType::I32);
 			m_j = m_fn.local(ValType::I32);
 			m_cyc = m_fn.local(ValType::I32);
@@ -1665,13 +1697,14 @@ namespace
 		// below 2^20), the next block runs without going back to it, its own entry checks running as they would
 		// from the dispatcher: a target in this page (when the PC is that target: pc_known, or checked here, as a
 		// branch end can take an exception) is tail-called directly; anything else goes through the module's
-		// lookup function (EmitLookup()), the dispatcher's cache lookup in wasm. CompileGroup() patches the calls
-		// with the index of the target's function in this module, or of the lookup function.
+		// lookup function (EmitLookup()), the dispatcher's cache lookup in wasm. BuildGroup() patches the calls
+		// with the index of the target's function in this module, or of the lookup function. With LinkMode::Loop the
+		// block returns to its module's EmitRunFunction() instead, with the block to run next where it is known.
 		void Leave(u32 target, bool pc_known)
 		{
 			Function& f = m_fn;
 			WritebackAll();
-			if (!s_link)
+			if (s_link == LinkMode::None)
 			{
 				f.i32_const(0);
 				f.return_();
@@ -1692,10 +1725,24 @@ namespace
 					f.i32_and();
 				}
 				f.if_();
-				m_links.push_back({f.return_call_patchable(), target});
+				if (s_link == LinkMode::Tail)
+				{
+					m_links.push_back({f.return_call_patchable(), target});
+				}
+				else
+				{
+					m_links.push_back({f.i32_const_patchable(), target});
+					f.return_();
+				}
 				f.end();
 			}
-			m_links.push_back({f.return_call_patchable(), kAnyPc});
+			if (s_link == LinkMode::Tail)
+			{
+				m_links.push_back({f.return_call_patchable(), kAnyPc});
+				return;
+			}
+			f.i32_const(0);
+			f.return_();
 		}
 
 		void CountStat(const char* name)
@@ -3837,7 +3884,7 @@ namespace
 			return CompileLoop(start, next);
 		}
 		Function& Body() { return m_fn; }
-		std::vector<std::pair<size_t, u32>> m_links; // tail calls to patch: body offset, target PC
+		std::vector<std::pair<size_t, u32>> m_links; // tail calls or results to patch: body offset, target PC
 
 	private:
 		Function& CompileLoop(u32 start, std::vector<u32>* next)
@@ -4020,9 +4067,12 @@ namespace
 			return;
 		Group* g = it->second;
 		s_slot_group.erase(it);
-		wasmjit_remove_function(slot);
+		if (!g->run_slot)
+			wasmjit_remove_function(slot);
 		if (--g->live == 0)
 		{
+			if (g->run_slot)
+				wasmjit_remove_function(g->run_slot);
 			wasmjit_release(g->first.instance);
 			wasmjit_release(g->first.module);
 			g->first = {};
@@ -4052,10 +4102,15 @@ namespace
 			s_warm.clear();
 		}
 		for (auto& [slot, g] : s_slot_group)
-			wasmjit_remove_function(slot);
+		{
+			if (!g->run_slot)
+				wasmjit_remove_function(slot);
+		}
 		s_slot_group.clear();
 		for (auto& g : s_groups)
 		{
+			if (g->run_slot)
+				wasmjit_remove_function(g->run_slot);
 			if (g->first.instance)
 				wasmjit_release(g->first.instance);
 			if (g->first.module)
@@ -4290,6 +4345,98 @@ namespace
 		return f;
 	}
 
+	// LinkMode::Loop: a module's own dispatcher, the one function it exports. Runs block `index`, then the block each
+	// one names (Leave()), then, as EmitLookup() does, whatever is at cpuRegs.pc while that is a block of this module.
+	// Returns to the C++ dispatcher for any other block, for its event test and when a block's entry checks fail.
+	// Only calls inside the module, so the stack does not grow and nothing depends on tail calls.
+	// slot_cell: where InstallGroup() puts the module's run_slot. (index) -> (i32).
+	Function EmitRunFunction(u32 nblocks, const u32* slot_cell)
+	{
+		Function f(1);
+		const u32 index = 0; // then the block's result, then its successor's s_pages entry
+		const u32 pc = f.local(ValType::I32);
+		f.loop();
+		f.block();
+		std::vector<u32> depths(nblocks);
+		for (u32 i = 0; i < nblocks; i++)
+		{
+			depths[i] = i;
+			f.block();
+		}
+		f.local_get(index);
+		f.br_table(depths, 0);
+		for (u32 i = 0; i < nblocks; i++)
+		{
+			f.end();
+			f.call(kFnFirstBlock + i);
+			f.local_set(index);
+			f.br(nblocks - 1 - i);
+		}
+		f.end();
+		f.local_get(index);
+		f.i32_const(kGoTo);
+		f.i32_ge_u();
+		f.if_();
+		f.local_get(index);
+		f.i32_const(kGoTo);
+		f.i32_sub();
+		f.local_set(index);
+		f.br(1);
+		f.end();
+		auto leave_if = [&] {
+			f.if_();
+			f.i32_const(0);
+			f.return_();
+			f.end();
+		};
+		f.local_get(index);
+		f.if_();
+		f.i32_const(1);
+		f.return_();
+		f.end();
+		f.i32_const(0);
+		f.i32_load(Addr(intJitBlockCycles()));
+		f.i32_const(1 << 20);
+		f.i32_ge_u();
+		leave_if();
+		f.i32_const(0);
+		f.i32_load(Addr(&cpuRegs.pc));
+		f.local_tee(pc);
+		f.i32_const(3);
+		f.i32_and();
+		leave_if();
+		f.local_get(pc);
+		f.i32_const(12);
+		f.i32_shr_u();
+		f.i32_const(2);
+		f.i32_shl();
+		f.i32_load(Addr(&s_pages[0]));
+		f.local_tee(index);
+		f.i32_eqz();
+		leave_if();
+		f.local_get(index);
+		f.local_get(pc);
+		f.i32_const(0xffc);
+		f.i32_and();
+		f.i32_add();
+		f.i32_load(0);
+		f.local_tee(index);
+		f.i32_const(kIndexBits);
+		f.i32_shr_u();
+		f.i32_const(0);
+		f.i32_load(Addr(slot_cell));
+		f.i32_ne();
+		leave_if();
+		f.local_get(index);
+		f.i32_const((1 << kIndexBits) - 1);
+		f.i32_and();
+		f.local_set(index);
+		f.br(0);
+		f.end();
+		f.unreachable();
+		return f;
+	}
+
 	// Compiles the block at entry, its neighbours in the same page and the warm entries of any page (JitHeat.h) into
 	// one module. False if entry cannot be compiled.
 	// What a module is compiled from when its code is generated on another thread (CompileJob): copies taken on the
@@ -4348,7 +4495,7 @@ namespace
 	// Adds EmitLookup()'s function after the blocks. Only linked exits (Leave()) call it.
 	void AddLookup(WasmJit::Module& m, u32 type_v_i)
 	{
-		if (!s_link)
+		if (s_link != LinkMode::Tail)
 			return;
 		const u32 lookup = m.add_function(type_v_i, EmitLookup(type_v_i));
 		if (EEJit::g_stats)
@@ -4368,7 +4515,7 @@ namespace
 		m.import_memory("env", "mem", 0, 65536, true);
 		m.import_table("env", "table", 0);
 
-		std::unique_ptr<u32[]> checked = std::make_unique<u32[]>(kMaxModuleBlocks);
+		std::unique_ptr<u32[]> checked = std::make_unique<u32[]>(kMaxModuleBlocks + 1); // the last: EmitRunFunction()'s slot_cell
 		std::vector<u32>& pcs = out->pcs;
 		std::vector<std::unique_ptr<BlockCompiler>> blocks;
 		std::vector<u32> work{entry};
@@ -4469,13 +4616,19 @@ namespace
 			for (const auto& [at, target] : blocks[i]->m_links)
 			{
 				const auto it = std::find(pcs.begin(), pcs.end(), target);
-				// kFnFirstBlock + nblocks (the lookup) when not found
-				fn.patch_func(at, kFnFirstBlock + static_cast<u32>(it - pcs.begin()));
+				const u32 to = static_cast<u32>(it - pcs.begin());
+				if (s_link == LinkMode::Loop)
+					fn.patch_func(at, it == pcs.end() ? 0 : kGoTo + to);
+				else
+					fn.patch_func(at, kFnFirstBlock + to); // kFnFirstBlock + nblocks (the lookup) when not found
 			}
 			const u32 index = m.add_function(t_v_i, fn);
 			char name[16];
-			std::snprintf(name, sizeof(name), "b%u", i);
-			m.export_function(name, index);
+			if (s_link != LinkMode::Loop)
+			{
+				std::snprintf(name, sizeof(name), "b%u", i);
+				m.export_function(name, index);
+			}
 			if (EEJit::g_stats)
 			{
 				std::snprintf(name, sizeof(name), "ee_%08x", pcs[i]);
@@ -4483,10 +4636,17 @@ namespace
 			}
 		}
 		AddLookup(m, t_v_i);
+		if (s_link == LinkMode::Loop)
+		{
+			const u32 run = m.add_function(m.type({ValType::I32}, {ValType::I32}), EmitRunFunction(nblocks, &checked[kMaxModuleBlocks]));
+			m.export_function("run", run);
+			if (EEJit::g_stats)
+				m.name_function(run, "ee_run");
+		}
 		for (const auto& bc : blocks)
 			out->cmp_descs.push_back(std::move(bc->m_cmp_desc));
 		blocks.clear();
-		out->bytes = m.finish();
+		out->bytes = m.finish(WasmJit::FoldOffsets());
 		out->checked = std::move(checked);
 		out->gen_ns = static_cast<u64>(timer.GetTimeNanoseconds());
 		return true;
@@ -4548,11 +4708,24 @@ namespace
 		}
 		g->first.module = module;
 		g->first.instance = instance;
+		if (s_link == LinkMode::Loop)
+		{
+			g->run_slot = wasmjit_add_function(instance, "run");
+			g->checked[kMaxModuleBlocks] = static_cast<u32>(g->run_slot);
+		}
 		for (u32 i = 0; i < pcs.size(); i++)
 		{
-			char name[16];
-			std::snprintf(name, sizeof(name), "b%u", i);
-			const int slot = wasmjit_add_function(instance, name);
+			int slot;
+			if (s_link == LinkMode::Loop)
+			{
+				slot = g->run_slot ? (g->run_slot << kIndexBits) | static_cast<int>(i) : 0;
+			}
+			else
+			{
+				char name[16];
+				std::snprintf(name, sizeof(name), "b%u", i);
+				slot = wasmjit_add_function(instance, name);
+			}
 			if (!slot)
 				continue;
 			int& ref = SlotRef(pcs[i]);
@@ -4574,6 +4747,8 @@ namespace
 		}
 		if (g->live == 0)
 		{
+			if (g->run_slot)
+				wasmjit_remove_function(g->run_slot);
 			wasmjit_release(instance);
 			wasmjit_release(module);
 			return false;
@@ -4879,12 +5054,13 @@ void EEJit::RequestFlush()
 	s_flush_requested = true;
 }
 
-// Whether blocks can be linked, which needs tail calls (return_call) that the engine runs.
-static bool EngineCanLink()
+// Whether blocks can be linked with tail calls (return_call) that the engine runs.
+static bool EngineCanTailCall()
 {
-	if (!wasmjit_tail_calls_usable())
+	// iOS validates tail calls, then crashes the page once blocks linked with them run.
+	if (WasmJit::IsJavaScriptCore())
 	{
-		Console.WriteLn("EE JIT: block linking off, this engine crashes on tail calls.");
+		Console.WriteLn("EE JIT: this engine crashes on tail calls, blocks are linked through a loop in each module.");
 		return false;
 	}
 	// Tail calls are in every current engine, but check.
@@ -4908,8 +5084,8 @@ void EEJit::Execute()
 		s_vmap_base = reinterpret_cast<uptr>(vtlbdata.vmap);
 	}
 
-	static const bool can_link = EngineCanLink();
-	s_link = can_link && g_link;
+	static const bool can_tail_call = EngineCanTailCall();
+	s_link = g_link == 0 ? LinkMode::None : (g_link == 1 && can_tail_call) ? LinkMode::Tail : LinkMode::Loop;
 
 	s_running = true;
 	u32* const block_cycles = intJitBlockCycles();
@@ -4929,7 +5105,10 @@ void EEJit::Execute()
 		{
 			entry = true;
 			s_dispatches++;
-			if (reinterpret_cast<BlockFn>(static_cast<uptr>(slot))() == 0) [[likely]]
+			const int result = s_link == LinkMode::Loop ?
+								   reinterpret_cast<RunFn>(static_cast<uptr>(slot >> kIndexBits))(slot & ((1 << kIndexBits) - 1)) :
+								   reinterpret_cast<BlockFn>(static_cast<uptr>(slot))();
+			if (result == 0) [[likely]]
 			{
 				if (*block_cycles >= (1u << 20)) [[unlikely]]
 					intJitStraightLineTest();

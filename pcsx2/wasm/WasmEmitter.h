@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include "wasm/WasmOffsets.h"
+
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -251,6 +253,15 @@ namespace WasmJit
 			m_body.bytes(pad, sizeof(pad));
 			return at;
 		}
+		// i32.const of a value below 2^27, patched later with patch_func().
+		size_t i32_const_patchable()
+		{
+			op(0x41);
+			const size_t at = m_body.data.size();
+			static constexpr u8 pad[5] = {0x80, 0x80, 0x80, 0x80, 0x00};
+			m_body.bytes(pad, sizeof(pad));
+			return at;
+		}
 		void patch_func(size_t at, u32 func)
 		{
 			for (int i = 0; i < 5; i++)
@@ -388,6 +399,13 @@ namespace WasmJit
 			v128_const(v);
 		}
 		void v128_const_splat(u32 a) { v128_const_i32x4(a, a, a, a); }
+		// Where in the wasm memory a copy of these 16 bytes is, for the life of the program; 0: nowhere.
+		using ConstAddress = u32 (*)(const u8* bytes16);
+		// Set before the first v128_pooled(): the pool is loaded from memory instead of made with v128.const.
+		// JavaScriptCore sees through the locals below and makes such a constant again at every use, in up to 4
+		// instructions; it cannot do that with a value it loaded.
+		void set_const_address(ConstAddress f) { m_const_address = f; }
+
 		// A v128 constant read from a local that the function's prologue initialises once (section 5.5:
 		// Node's V8 rematerialises every v128.const at each use inside a loop). Same value, same local.
 		void v128_pooled(const void* bytes16)
@@ -406,9 +424,22 @@ namespace WasmJit
 			std::array<u8, 16> value;
 			std::memcpy(value.data(), key, 16);
 			m_const_pool.emplace_back(value, index);
-			m_prologue.byte(0xfd);
-			m_prologue.uleb(static_cast<u32>(Simd::V128Const));
-			m_prologue.bytes(key, 16);
+			if (const u32 address = m_const_address ? m_const_address(key) : 0)
+			{
+				m_prologue.byte(0x41); // i32.const
+				m_prologue.sleb(static_cast<s32>(address));
+				m_prologue.byte(0xfd);
+				m_prologue.uleb(static_cast<u32>(Simd::V128Load));
+				m_prologue.uleb(4); // alignment
+				m_prologue.uleb(0); // offset
+				m_count++;
+			}
+			else
+			{
+				m_prologue.byte(0xfd);
+				m_prologue.uleb(static_cast<u32>(Simd::V128Const));
+				m_prologue.bytes(key, 16);
+			}
 			m_prologue.byte(0x21); // local.set
 			m_prologue.uleb(index);
 			m_count += 2;
@@ -477,6 +508,7 @@ namespace WasmJit
 		ByteBuffer m_body;
 		ByteBuffer m_prologue; // v128 constant pool initialisation, placed before the body
 		std::vector<std::pair<std::array<u8, 16>, u32>> m_const_pool;
+		ConstAddress m_const_address = nullptr;
 		std::vector<std::pair<u32, ValType>> m_locals;
 		u32 m_next_local;
 		u32 m_count = 0;
@@ -528,6 +560,7 @@ namespace WasmJit
 			ByteBuffer& b = import_header(mod, field);
 			b.byte(0x00);
 			b.uleb(type);
+			m_import_types.push_back(type);
 			return m_num_imported_funcs++;
 		}
 
@@ -553,8 +586,11 @@ namespace WasmJit
 			m_num_exports++;
 		}
 
-		std::vector<u8> finish() const
+		// fold_offsets: rewrite accesses with large offsets (WasmOffsets.h).
+		std::vector<u8> finish(bool fold_offsets = false)
 		{
+			if (fold_offsets)
+				FoldOffsets();
 			ByteBuffer m;
 			static constexpr u8 header[8] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
 			m.bytes(header, sizeof(header));
@@ -633,6 +669,17 @@ namespace WasmJit
 		}
 
 	private:
+		void FoldOffsets()
+		{
+			std::vector<OffsetFolder::Arity> types;
+			for (const ByteBuffer& t : m_types) // 0x60, the parameters' count and types, the results' (fewer than 128)
+				types.push_back({t.data[1], t.data[2 + t.data[1]]});
+			std::vector<u32> funcs = m_import_types;
+			funcs.insert(funcs.end(), m_func_types.begin(), m_func_types.end());
+			OffsetFolder folder(types, funcs);
+			for (size_t i = 0; i < m_bodies.size(); i++)
+				folder.Run(m_bodies[i].data, m_hints[i]);
+		}
 		static void section(ByteBuffer& m, u8 id, const ByteBuffer& contents)
 		{
 			m.byte(id);
@@ -650,6 +697,7 @@ namespace WasmJit
 		ByteBuffer m_imports;
 		u32 m_num_imports = 0;
 		u32 m_num_imported_funcs = 0;
+		std::vector<u32> m_import_types; // of the imported functions
 		std::vector<u32> m_func_types;
 		std::vector<ByteBuffer> m_bodies;
 		std::vector<std::vector<std::pair<u32, u8>>> m_hints; // per defined function: body offset, value

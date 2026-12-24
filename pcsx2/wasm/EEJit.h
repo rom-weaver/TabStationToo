@@ -17,8 +17,8 @@ namespace EEJit
 {
 	// 0: interpreter only; 1: JIT (default). Read when the EE starts executing (intExecute()).
 	extern int g_mode;
-	// Block linking (-eejit-link 0 turns it off, for comparisons).
-	extern bool g_link;
+	// Block linking: 0 off, 1 as the engine allows, 2 through a loop in each module (-eejit-link, for comparisons).
+	extern int g_link; // 0: every block returns to the dispatcher, 1: linked blocks, 2: linked without tail calls, as on JavaScriptCore
 
 	// Compare mode (-eejit-trace in the headless runner): a hash of the EE state is updated at every branch test
 	// and printed every 2^g_trace_shift tests, so that a JIT run and an interpreter run can be compared state by

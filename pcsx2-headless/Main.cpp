@@ -59,6 +59,7 @@
 #include "pcsx2/wasm/VU1JitEmit.h"
 #include "pcsx2/wasm/VU1JitFuzz.h"
 #include "pcsx2/wasm/VU1JitHooks.h"
+#include "pcsx2/wasm/WasmJitRuntime.h"
 #endif
 
 static MemorySettingsInterface s_settings_interface;
@@ -413,7 +414,9 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 		else if (arg == "-iopjit" && has_value)
 			IopJit::g_mode = StringUtil::FromChars<int>(argv[++i]).value_or(1);
 		else if (arg == "-eejit-link" && has_value)
-			EEJit::g_link = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
+			EEJit::g_link = StringUtil::FromChars<int>(argv[++i]).value_or(1);
+		else if (arg == "-jit-fold-offsets" && has_value)
+			WasmJit::g_fold_offsets = StringUtil::FromChars<int>(argv[++i]).value_or(-1);
 		else if (arg == "-eejit-mask" && has_value)
 			EEJit::g_dbgmask = StringUtil::FromChars<u32>(argv[++i]).value_or(0);
 		else if (arg == "-eejit-stats")
@@ -484,12 +487,14 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 								 "         [-loadstate FILE] [-savestate FILE] [-unlimited]\n"
 								 "         [-wav FILE.wav [-wav-realtime [-wav-period FRAMES]]]\n"
 								 "         [-set Section/Key=Value]... [-disc-check [LSN,LSN,...]] [disc image]\n"
-								 "         [-eejit 0|1] [-eejit-link 0|1] [-iopjit 0|1] [-eejit-stats] [-eejit-trace SHIFT[,FROM,TO]] [-eejit-mask BITS]\n"
+								 "         [-eejit 0|1] [-eejit-link 0|1|2] [-jit-fold-offsets 0|1] [-iopjit 0|1] [-eejit-stats] [-eejit-trace SHIFT[,FROM,TO]] [-eejit-mask BITS]\n"
 								 "         [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
 								 "         [-eejit-hot N[,M[,B]]] [-iopjit-hot N[,M[,B]]] [-jit-budget US] [-jit-compile-stats VSYNCS]\n",
 				argv[0]);
 			std::fprintf(stderr, "  -eejit 0 runs the EE interpreter instead of the EE JIT, -iopjit 0 the IOP interpreter instead of the IOP JIT;\n"
 								 "  -eejit-trace prints EE and IOP state hashes to compare runs.\n"
+								 "  -eejit-link 0 goes back to C++ after every EE block, 2 links blocks as on Safari, without tail calls;\n"
+								 "  -jit-fold-offsets 1 also puts addresses into generated code as on Safari, 0 never.\n"
 								 "  -eejit-spin 0 runs idle loops iteration by iteration instead of skipping to the next event.\n"
 								 "  -eejit-list-out writes the EE JIT's code log (the blocks it compiled) to FILE at the end; -eejit-list\n"
 								 "         uses such a file as the code list: those blocks compile on their first run, and ahead when the\n"

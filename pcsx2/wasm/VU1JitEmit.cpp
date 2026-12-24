@@ -8,6 +8,7 @@
 #include "MTVU.h"
 #include "VUops.h"
 #include "WasmEmitter.h"
+#include "WasmJitRuntime.h"
 
 #include <emscripten/emscripten.h>
 
@@ -319,6 +320,8 @@ namespace VU1Jit
 			{
 				if (use)
 					m_use = *use;
+				if (WasmJit::IsJavaScriptCore())
+					m_f.set_const_address(&WasmJit::ConstantAddress);
 				m_type_run = m_m.type({ValType::I32}, {ValType::I32});
 				const u32 t1 = m_m.type({ValType::I32}, {});
 				const u32 t2 = m_m.type({ValType::I32, ValType::I32}, {});
@@ -566,7 +569,7 @@ namespace VU1Jit
 			{
 				m_f.i32_const(0); // unreachable: every path returns
 				m_m.export_function("run", m_m.add_function(m_type_run, m_f));
-				m_out->wasm = m_m.finish();
+				m_out->wasm = m_m.finish(WasmJit::FoldOffsets());
 			}
 
 		private:
