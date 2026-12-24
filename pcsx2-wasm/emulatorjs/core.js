@@ -43,6 +43,10 @@
 	const FIRST_AXIS = 16;
 
 	const log = (text) => console.log(`[tabstationtoo] ${text}`);
+	const PERF_MS = 5000;
+	// pcsx2web_perf_ring() in Main.cpp: records of doubles, one per vsync. The busy and compile times are cumulative.
+	const PERF_RECORDS = 8192, PERF_FIELDS = 12;
+	const PERF = { WALL: 1, EE: 2, GS: 3, VU1: 4, COMPILE: 5, PIPELINES: 7, RATE: 8 };
 	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 	window.EJS_Runtime = (options) => new Promise((resolve, reject) => {
@@ -60,6 +64,7 @@
 		let paused = false;
 		let closed = false;
 		let booted = false;
+		let renderer = 'unknown';
 
 		const draw2d = () => (frame.ctx = frame.ctx || canvas.getContext('2d', { alpha: false }));
 
@@ -104,6 +109,35 @@
 			sizeCanvas(width, height);
 			draw2d().putImageData(frame.image, 0, 0);
 			frame.count++;
+		}
+
+		function perfRecord(index) {
+			const at = (M._pcsx2web_perf_ring() >>> 0) + (index % PERF_RECORDS) * PERF_FIELDS * 8;
+			return Array.from(new Float64Array(memory.buffer, at, PERF_FIELDS));
+		}
+
+		// Prints a speed line every few seconds of play. rom-weaver's app log records it.
+		function reportPerf() {
+			let last = M._pcsx2web_perf_written() >>> 0;
+			const timer = setInterval(() => {
+				if (closed)
+					return clearInterval(timer);
+				const written = M._pcsx2web_perf_written() >>> 0;
+				const frames = written - last;
+				if (last > 0 && frames > 0 && frames < PERF_RECORDS) {
+					const from = perfRecord(last - 1), to = perfRecord(written - 1);
+					const change = (field) => to[field] - from[field];
+					const perFrame = (field) => (change(field) / frames).toFixed(1);
+					const fps = frames * 1000 / change(PERF.WALL);
+					console.log(`[tabstationtoo-perf] speed ${Math.round(fps / to[PERF.RATE] * 100)}% `
+						+ `(${fps.toFixed(1)} of ${to[PERF.RATE].toFixed(1)} fps), busy ms/frame EE ${perFrame(PERF.EE)} `
+						+ `GS ${perFrame(PERF.GS)} VU1 ${perFrame(PERF.VU1)}, compiled ${Math.round(change(PERF.COMPILE))} ms, `
+						+ `${change(PERF.PIPELINES)} pipelines, renderer ${renderer}, picture ${canvas.width}x${canvas.height}, `
+						+ `webgpu ${navigator.gpu ? 'yes' : 'no'}, jspi ${globalThis.tstNoJSPI ? 'no' : 'yes'}, `
+						+ `cores ${navigator.hardwareConcurrency}`);
+				}
+				last = written;
+			}, PERF_MS);
 		}
 
 		// With WebGPU the picture is drawn at the canvas's size on the screen.
@@ -348,8 +382,14 @@
 			canvas: undefined,
 			callbacks: options.callbacks,
 			tstFramePort: onFramePort,
-			tstGpuMode: ({ hw, reason }) => log(`Renderer: ${hw ? 'hardware' : 'software'}${reason ? ` (${reason})` : ''}`),
-			tstGpuFallback: (reason) => log(`WebGPU fallback: ${reason}`),
+			tstGpuMode: ({ hw, reason }) => {
+				renderer = `${hw ? 'hardware' : 'software'}${reason ? ` (${reason})` : ''}`;
+				log(`Renderer: ${renderer}`);
+			},
+			tstGpuFallback: (reason) => {
+				renderer = `software (${reason})`;
+				log(`WebGPU fallback: ${reason}`);
+			},
 			print: (text) => log(text),
 			printErr: (text) => log(text),
 			locateFile: (file) => (file.endsWith('.js') ? mainUrl : file.endsWith('.data') ? systemUrl : options.locateFile(file)),
@@ -364,6 +404,7 @@
 					startAudio();
 					drawLoop();
 					followCanvasSize();
+					reportPerf();
 					start(args).catch(fail);
 				};
 				M.resumeMainLoop = nothing;
