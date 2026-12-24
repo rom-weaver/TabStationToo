@@ -4871,6 +4871,24 @@ void EEJit::RequestFlush()
 	s_flush_requested = true;
 }
 
+// Whether blocks can be linked, which needs tail calls (return_call) that the engine runs.
+static bool EngineCanLink()
+{
+	if (!wasmjit_tail_calls_usable())
+	{
+		Console.WriteLn("EE JIT: block linking off, this engine crashes on tail calls.");
+		return false;
+	}
+	// Tail calls are in every current engine, but check.
+	WasmJit::Module m;
+	const u32 t = m.type({}, {ValType::I32});
+	Function fn(0);
+	fn.patch_func(fn.return_call_patchable(), 0);
+	m.add_function(t, fn);
+	const std::vector<u8> bytes = m.finish();
+	return wasmjit_validate(bytes.data(), bytes.size()) != 0;
+}
+
 void EEJit::Execute()
 {
 	if (s_failed)
@@ -4882,16 +4900,7 @@ void EEJit::Execute()
 		s_vmap_base = reinterpret_cast<uptr>(vtlbdata.vmap);
 	}
 
-	static const bool can_link = [] {
-		// Tail calls (return_call): in every current engine, but check.
-		WasmJit::Module m;
-		const u32 t = m.type({}, {ValType::I32});
-		Function fn(0);
-		fn.patch_func(fn.return_call_patchable(), 0);
-		m.add_function(t, fn);
-		const std::vector<u8> bytes = m.finish();
-		return wasmjit_validate(bytes.data(), bytes.size()) != 0;
-	}();
+	static const bool can_link = EngineCanLink();
 	s_link = can_link && g_link;
 
 	s_running = true;

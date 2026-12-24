@@ -15,6 +15,7 @@
 extern "C" {
 int wasmjit_compile(const void* ptr, size_t len);
 int wasmjit_validate(const void* ptr, size_t len);
+int wasmjit_tail_calls_usable();
 int wasmjit_instantiate(int module);
 int wasmjit_add_function(int instance, const char* name);
 void wasmjit_remove_function(int index);

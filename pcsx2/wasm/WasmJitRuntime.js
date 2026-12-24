@@ -45,6 +45,10 @@ addToLibrary({
 	wasmjit_validate__deps: ['$HEAPU8'],
 	wasmjit_validate: (ptr, len) => (WebAssembly.validate(HEAPU8.slice(ptr, ptr + len)) ? 1 : 0),
 
+	// 0 on JavaScriptCore (Safari, and every browser on iOS), else 1. iOS validates tail calls, then crashes the
+	// page once blocks linked with them run. Only V8 has "    at " stack frames and only SpiderMonkey InternalError.
+	wasmjit_tail_calls_usable: () => (/^ +at /m.test(new Error().stack) || typeof InternalError == 'function' ? 1 : 0),
+
 	// Instantiates a module. The import object offers everything generated code may import:
 	//   env.mem     the shared memory (declared shared, min 0, max 65536 pages in the module)
 	//   env.table   this thread's function table: generated code calls C++ helpers and interpreter functions with
