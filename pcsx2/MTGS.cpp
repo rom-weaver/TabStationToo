@@ -26,6 +26,7 @@
 // How long MTGS spins for a VU1 program's XGKICK before it sleeps (see Command::MTVUGSPacket).
 static constexpr int XGKICK_SPIN_MIN = 256;
 static constexpr int XGKICK_SPIN_MAX = 32768;
+static constexpr u64 XGKICK_SHORT_SLEEP_NS = 100'000; // GetCPUTicks() counts nanoseconds here
 static int s_xgkick_spins = XGKICK_SPIN_MAX;
 #endif
 
@@ -480,23 +481,35 @@ void MTGS::MainLoop()
 					if (!vu1Thread.semaXGkick.TryWait())
 					{
 						mtvu_lock.unlock();
-						bool kicked = false;
 #ifdef __EMSCRIPTEN__
+						bool kicked = false;
 						Threading::ScopedWaitTimer timer;
 						// A VU1 program usually ends within microseconds, and waking a sleeping MTGS costs the
 						// VU thread a call to JS (Atomics.notify) per program, 13 % of its time in the crowd
 						// benchmark: spin first, so its Post() finds no sleeper (100 figures in Chrome: 102-104 %
 						// -> 104-110 %). The spin grows while it catches kicks and halves when it ends up
-						// sleeping anyway, so long VU1 programs or a busy machine do not cost a spinning core.
+						// in a long sleep anyway, so long VU1 programs or a busy machine do not cost a spinning core.
 						int spins = s_xgkick_spins;
 						while (spins > 0 && !(kicked = vu1Thread.semaXGkick.TryWait()))
 							spins--;
-						s_xgkick_spins = kicked ? std::min(XGKICK_SPIN_MAX, s_xgkick_spins + s_xgkick_spins / 8 + 64) :
-						                          std::max(XGKICK_SPIN_MIN, s_xgkick_spins / 2);
-#endif
-						// Wait for MTVU to complete vu1 program
-						if (!kicked)
+						if (kicked)
+						{
+							s_xgkick_spins = std::min(XGKICK_SPIN_MAX, s_xgkick_spins + s_xgkick_spins / 8 + 64);
+						}
+						else
+						{
+							// Halving after every sleep alone never recovers: a few long waits in a row leave a spin
+							// too short to catch any kick, for good. After a short sleep, spin longer instead.
+							const u64 start = GetCPUTicks();
 							vu1Thread.semaXGkick.Wait();
+							s_xgkick_spins = (GetCPUTicks() - start < XGKICK_SHORT_SLEEP_NS) ?
+							                     std::min(XGKICK_SPIN_MAX, s_xgkick_spins * 2) :
+							                     std::max(XGKICK_SPIN_MIN, s_xgkick_spins / 2);
+						}
+#else
+						// Wait for MTVU to complete vu1 program
+						vu1Thread.semaXGkick.Wait();
+#endif
 						mtvu_lock.lock();
 					}
 					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
