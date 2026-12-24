@@ -10,12 +10,15 @@
 #include "common/Pcsx2Types.h"
 
 #include <cstddef>
+#include <cstring>
+#include <iterator>
+#include <mutex>
 #include <vector>
 
 extern "C" {
 int wasmjit_compile(const void* ptr, size_t len);
 int wasmjit_validate(const void* ptr, size_t len);
-int wasmjit_tail_calls_usable();
+int wasmjit_is_jsc();
 int wasmjit_instantiate(int module);
 int wasmjit_add_function(int instance, const char* name);
 void wasmjit_remove_function(int index);
@@ -26,6 +29,35 @@ char* wasmjit_engine();
 
 namespace WasmJit
 {
+	// Whether generated code runs on JavaScriptCore: Safari, and every browser on iOS.
+	inline bool IsJavaScriptCore()
+	{
+		static const bool jsc = wasmjit_is_jsc() != 0;
+		return jsc;
+	}
+
+	// -1: WasmOffsets.h's pass runs on JavaScriptCore only. 0, 1: never, always (-jit-fold-offsets, for comparisons).
+	inline int g_fold_offsets = -1;
+	inline bool FoldOffsets() { return g_fold_offsets < 0 ? IsJavaScriptCore() : g_fold_offsets != 0; }
+
+	// The address of a copy of a 16-byte constant, for generated code to load it from (Function::set_const_address()),
+	// or 0 when there are too many. Any thread.
+	inline u32 ConstantAddress(const u8* bytes16)
+	{
+		alignas(16) static u8 constants[256][16];
+		static u32 count = 0;
+		static std::mutex mutex;
+		std::lock_guard lock(mutex);
+		u32 i = 0;
+		while (i < count && std::memcmp(constants[i], bytes16, 16) != 0)
+			i++;
+		if (i == std::size(constants))
+			return 0;
+		if (i == count)
+			std::memcpy(constants[count++], bytes16, 16);
+		return static_cast<u32>(reinterpret_cast<uptr>(constants[i]));
+	}
+
 	enum class LoadResult
 	{
 		Ok,

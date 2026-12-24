@@ -1025,7 +1025,7 @@ namespace
 		}
 		s_warm.erase(s_warm.begin(), s_warm.begin() + warm_taken);
 
-		const std::vector<u8> bytes = m.finish();
+		const std::vector<u8> bytes = m.finish(WasmJit::FoldOffsets());
 		s_wasm_bytes += bytes.size();
 		const int module = wasmjit_compile(bytes.data(), bytes.size());
 		const int instance = module > 0 ? wasmjit_instantiate(module) : 0;
