@@ -8,6 +8,7 @@
 #include "common/HostSys.h"
 #include "common/Threading.h"
 
+#include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
 
 #include <ctime>
@@ -32,9 +33,10 @@ u64 GetTickFrequency()
 
 u64 GetCPUTicks()
 {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (static_cast<u64>(ts.tv_sec) * 1000000000ULL) + ts.tv_nsec;
+	// Not clock_gettime(): it passes 64-bit values to JavaScript as BigInts, one heap object each. The frame
+	// limiter reads the clock about 260,000 times a second while it waits, and WebKit kept the garbage: the
+	// tab grew by about 30 MB a second. This is the clock clock_gettime(CLOCK_MONOTONIC) reads.
+	return static_cast<u64>(emscripten_get_now() * 1000000.0);
 }
 
 std::string GetOSVersionString()
