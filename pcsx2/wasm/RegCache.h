@@ -31,7 +31,7 @@ namespace WasmJit
 		} \
 	} while (0)
 
-	// Up to 64 registers of one type (I32, I64 or F32) at the wasm addresses addr(r); those of `i32_regs` are I32.
+	// Up to 64 registers of one type (I32, I64 or F32) at the wasm addresses addr(r), some of which can be I32 (Types).
 	class RegCache
 	{
 	public:
@@ -43,13 +43,22 @@ namespace WasmJit
 		};
 
 		using AddrFn = u32 (*)(u32);
+		struct Types
+		{
+			Types(ValType all, u64 i32 = 0)
+				: type(all)
+				, i32_regs(i32)
+			{
+			}
+			ValType type;
+			u64 i32_regs; // the registers that are I32 whatever `type` is
+		};
 
-		RegCache(Function& f, ValType type, u32 count, AddrFn addr, u64 i32_regs = 0)
+		RegCache(Function& f, Types types, u32 count, AddrFn addr)
 			: m_f(f)
-			, m_type(type)
+			, m_types(types)
 			, m_count(count)
 			, m_addr(addr)
-			, m_i32_regs(i32_regs)
 		{
 		}
 
@@ -127,7 +136,7 @@ namespace WasmJit
 		static u64 Bit(u32 r) { return 1ull << r; }
 
 	private:
-		ValType Type(u32 r) const { return (m_i32_regs & Bit(r)) ? ValType::I32 : m_type; }
+		ValType Type(u32 r) const { return (m_types.i32_regs & Bit(r)) ? ValType::I32 : m_types.type; }
 		u32 Local(u32 r)
 		{
 			if (!(m_has_local & Bit(r)))
@@ -149,10 +158,9 @@ namespace WasmJit
 		}
 
 		Function& m_f;
-		ValType m_type;
+		Types m_types;
 		u32 m_count;
 		AddrFn m_addr;
-		u64 m_i32_regs;
 		State m_s;
 		u64 m_has_local = 0;
 		u32 m_local[64] = {};

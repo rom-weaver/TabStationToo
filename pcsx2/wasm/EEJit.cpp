@@ -51,6 +51,7 @@
 #include "wasm/EEJit.h"
 #include "wasm/JitHeat.h"
 #include "wasm/RegCache.h"
+#include "wasm/VuEmit.h"
 #include "wasm/WasmEmitter.h"
 #include "wasm/WasmJitRuntime.h"
 
@@ -1430,7 +1431,7 @@ namespace
 			, m_checked(checked)
 			, m_fn(0)
 			, m_regs(m_fn, ValType::I64, kNumRegs, &RegAddr)
-			, m_fregs(m_fn, ValType::F32, kNumFRegs, &FRegAddr, 1ull << kFCR31)
+			, m_fregs(m_fn, {ValType::F32, 1ull << kFCR31}, kNumFRegs, &FRegAddr)
 		{
 			if (WasmJit::IsJavaScriptCore())
 				m_fn.set_const_address(&WasmJit::ConstantAddress);
@@ -2363,37 +2364,6 @@ namespace
 			}
 			return m_iloc[i];
 		}
-		// fpuDouble() of the i32 bits on the stack, as f32: exponent 0 gives the signed zero, 255 the signed maximum.
-		void FpuDouble()
-		{
-			Function& f = m_fn;
-			const u32 x = ILocal(0), e = ILocal(1);
-			f.local_tee(x);
-			f.i32_const(0x7f800000);
-			f.i32_and();
-			f.local_set(e);
-			// e == 0x7f800000 ? (x & sign) | max : x
-			f.local_get(x);
-			f.i32_const(static_cast<s32>(0x80000000u));
-			f.i32_and();
-			f.i32_const(0x7f7fffff);
-			f.i32_or();
-			f.local_get(x);
-			f.local_get(e);
-			f.i32_const(0x7f800000);
-			f.i32_eq();
-			f.select();
-			// e == 0 ? x & sign : that
-			f.local_set(x); // x now holds the clamped value; the sign is the same
-			f.local_get(x);
-			f.i32_const(static_cast<s32>(0x80000000u));
-			f.i32_and();
-			f.local_get(x);
-			f.local_get(e);
-			f.i32_eqz();
-			f.select();
-			f.f32_reinterpret_i32();
-		}
 		static constexpr u32 FPU_O = 0x8000, FPU_U = 0x4000, FPU_SO = 0x10, FPU_SU = 0x8, FPU_I = 0x20000, FPU_D = 0x10000,
 							 FPU_SI = 0x40, FPU_SD = 0x20;
 
@@ -2453,6 +2423,15 @@ namespace
 			f.f32_reinterpret_i32();
 			f.local_set(x);
 			f.end();
+		}
+		// fpuDouble() of the i32 bits on the stack, as f32 (vuDouble() too).
+		void FpuDouble()
+		{
+			const u32 x = FLocal(0);
+			m_fn.f32_reinterpret_i32();
+			m_fn.local_set(x);
+			FpuClamp(x);
+			m_fn.local_get(x);
 		}
 		// fpuDouble() of FPR r (or ACC) on the stack; `x`: an f32 local to use.
 		void PushFpu(u32 r, u32 x)
@@ -2874,6 +2853,7 @@ namespace
 		}
 
 		enum class C2 { None, Fmac, QMFC2, QMTC2, CFC2, CTC2, NOP, MOVE, MR32, ABS, ITOF, FTOI, Cross, MinMax, CLIP, DIV, SQRT, RSQRT };
+		static constexpr u32 kMaskMemory = 0x80000000u; // g_dbgmask's bit for LQC2 and SQC2, above the C2 values'
 		enum FK { FADD, FSUB, FMUL, FMADD, FMSUB };
 		struct Cop2Op
 		{
@@ -3076,7 +3056,7 @@ namespace
 			switch (d.kind)
 			{
 				case Kind::LQC2: case Kind::SQC2:
-					return !(EEJit::g_dbgmask & 0x10000);
+					return !(EEJit::g_dbgmask & kMaskMemory);
 				case Kind::COP2:
 					return o.type != C2::None && o.type != C2::CFC2 && o.type != C2::CTC2 &&
 						   !(EEJit::g_dbgmask & (1u << static_cast<int>(o.type)));
@@ -3167,25 +3147,7 @@ namespace
 
 		// vuDouble() of the lanes on the stack with the overflow clamp on (also VU_MAC_UPDATE's result), as the VU1
 		// JIT's Emitter::Clamp().
-		void ClampTop()
-		{
-			using S = WasmJit::Simd;
-			Function& f = m_fn;
-			const u32 v = VLocal(6);
-			f.local_tee(v);
-			Splat(0x7f7fffffu);
-			SimdOp(S::I32x4MinS);
-			Splat(0xff7fffffu);
-			SimdOp(S::I32x4MinU);
-			f.local_get(v);
-			Splat(0x7fffffffu);
-			SimdOp(S::V128And);
-			Splat(0x007fffffu);
-			SimdOp(S::I32x4GtS);
-			Splat(SIGN);
-			SimdOp(S::V128Or);
-			SimdOp(S::V128And);
-		}
+		void ClampTop() { VuClamp(m_fn, VLocal(6)); }
 		void PushClampedVF(u32 r, u32 need)
 		{
 			PushVF(r);
@@ -3504,22 +3466,10 @@ namespace
 				clean = 0;
 			}
 			f.local_set(b);
-			const auto both = [&](S op) {
-				f.local_get(a);
-				f.local_get(b);
-				SimdOp(op);
-			};
 			if (fs == 0 || (ft == 0 && o.bc < 4)) // VF0's lanes are not negative
-				both(max ? S::I32x4MaxS : S::I32x4MinS);
+				VuBoth(f, a, b, max ? S::I32x4MaxS : S::I32x4MinS);
 			else
-			{
-				both(max ? S::I32x4MinS : S::I32x4MaxS);
-				both(max ? S::I32x4MaxS : S::I32x4MinS);
-				both(S::V128And);
-				f.i32_const(31);
-				SimdOp(S::I32x4ShrS);
-				SimdOp(S::V128Bitselect);
-			}
+				VuMinMax(f, a, b, max);
 			f.local_set(r);
 			SetVF(fd, r, dest, clean);
 		}
@@ -3583,7 +3533,7 @@ namespace
 			FlushRunFlags(); // they set bits of the same words
 			const u32 ft = Rt(code), fs = Rd(code), fsf = (code >> 21) & 3, ftf = (code >> 23) & 3;
 			const u32 t = ILocal(2), s = ILocal(3);
-			// The operands' bits; ILocal(0) and ILocal(1) are FpuDouble()'s, which is vuDouble() too.
+			// The operands' bits.
 			Ld32(Addr(&VU0.VF[ft].UL[ftf]));
 			f.local_set(t);
 			if (o.type != C2::SQRT)
@@ -3762,12 +3712,7 @@ namespace
 					// The conversion saturates by sign as floatToInt() does, but gives 0 for a NaN: made the largest
 					// number of its sign first. A clean operand has none, nor has its product.
 					if ((clean & dest) != dest)
-					{
-						Splat(0x7f7fffffu);
-						SimdOp(S::I32x4MinS);
-						Splat(0xff7fffffu);
-						SimdOp(S::I32x4MinU);
-					}
+						VuSaturate(f);
 					SimdOp(S::I32x4TruncSatF32x4S);
 					clean = 0;
 					break;
@@ -3778,13 +3723,12 @@ namespace
 			SetVF(ft, r, dest, clean);
 		}
 
-		// LQC2 and SQC2: directly mapped memory here, anything else through the interpreter's function.
-		void RunMemory(u32 pc, const Cop2RunOp& op)
+		// The address of LQC2 or SQC2 through the vmap: m_a the guest's, m_v the host's. Leaves on the stack whether it
+		// is not directly mapped.
+		void TranslateCop2Address(u32 code)
 		{
 			Function& f = m_fn;
-			const u32 code = op.code, rs = Rs(code), rt = Rt(code);
-			const bool load = op.d.kind == Kind::LQC2;
-			LoadGPR32(rs);
+			LoadGPR32(Rs(code));
 			f.i32_const(Imm(code));
 			f.i32_add();
 			f.local_tee(m_a);
@@ -3799,6 +3743,15 @@ namespace
 			f.local_tee(m_v);
 			f.i64_const(0);
 			f.i64_lt_s();
+		}
+
+		// LQC2 and SQC2: directly mapped memory here, anything else through the interpreter's function.
+		void RunMemory(u32 pc, const Cop2RunOp& op)
+		{
+			Function& f = m_fn;
+			const u32 code = op.code, rt = Rt(code);
+			const bool load = op.d.kind == Kind::LQC2;
+			TranslateCop2Address(code);
 			const RegState fast = Regs();
 			const bool cyc_dirty = m_cyc_dirty;
 			f.if_();
@@ -3963,7 +3916,7 @@ namespace
 					return true;
 				}
 			}
-			else if (EEJit::g_dbgmask & 0x10000)
+			else if (EEJit::g_dbgmask & kMaskMemory)
 				return false;
 			m_pending += d.op->cycles;
 			s_native_instrs++;
@@ -3982,22 +3935,7 @@ namespace
 			f.br_if(0);
 			if (lq || sq)
 			{
-				const u32 rs = Rs(code);
-				LoadGPR32(rs);
-				f.i32_const(Imm(code));
-				f.i32_add();
-				f.local_tee(m_a);
-				f.i32_const(12);
-				f.i32_shr_u();
-				f.i32_const(3);
-				f.i32_shl();
-				f.i64_load(static_cast<u32>(s_vmap_base));
-				f.local_get(m_a);
-				f.i64_extend_i32_u();
-				f.i64_add();
-				f.local_tee(m_v);
-				f.i64_const(0);
-				f.i64_lt_s();
+				TranslateCop2Address(code);
 				f.br_if(0);
 				EEJIT_CHECK(Regs() == pre);
 				if (lq)
