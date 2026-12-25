@@ -564,13 +564,14 @@ namespace VU1Jit
 		{
 			GeneratedProgram p;
 
-			// Registers: 60% special float operands, random VF0 and VI0 now and then.
+			// Registers: 60% special float operands, random VI0 now and then. A random VF0 only checks that the
+			// dispatcher takes the interpreter (HasConstantVF0()).
 			for (u32 i = 0; i < 32; i++)
 			{
 				for (u32 l = 0; l < 4; l++)
 					vu.VF[i].UL[l] = RandomFloatBits(m_rng, 60);
 			}
-			if (m_rng.Chance(70))
+			if (m_rng.Chance(98))
 			{
 				vu.VF[0].UL[0] = vu.VF[0].UL[1] = vu.VF[0].UL[2] = 0;
 				vu.VF[0].UL[3] = 0x3f800000;
