@@ -2389,7 +2389,7 @@ namespace
 			return m_floc[i];
 		}
 
-		// Is the number in f32 local x of exponent 0 (zero or denormal) or 255? One test for the common case.
+		// Tests whether f32 local x has exponent 0 (zero or denormal) or 255: one test for the common case.
 		void FpuIsSpecial(u32 x)
 		{
 			Function& f = m_fn;
@@ -3034,12 +3034,10 @@ namespace
 		}
 
 		// ---- runs of COP2 instructions ------------------------------------------------------------------------
-		// VU0 can only start running in a call, so consecutive COP2 instructions (with the loads and stores of VFs
-		// and the EE instructions of RunFiller() between them) test VPU_STAT once. In the fast path the VFs read or
-		// written stay in locals, which also remember the lanes that need no Clamp() (a result, or a clamped
-		// operand's), and only the last FMAC's flags are worked out, with the sticky bits of the ones before it. The
-		// VFs are written through to memory; the flags are written at the end of the run and before anything that
-		// may read them (FlushRunFlags()). When VU0 is running, the interpreter's functions run the whole run.
+		// A run: consecutive COP2 instructions, LQC2 and SQC2, with the EE instructions of RunFiller() between them.
+		// VU0 can only start running in a call, so a run tests VPU_STAT once. While VU0 runs, the interpreter's
+		// functions run the whole run. Otherwise the VFs stay in locals, written through to memory, and only the last
+		// FMAC's flags are worked out, with the sticky bits of the ones before it (FlushRunFlags()).
 		struct Cop2RunOp
 		{
 			u32 code;
@@ -3236,33 +3234,13 @@ namespace
 				StoreVU0Code(m_run.vu_code);
 			if (!m_run.raw)
 				return;
-			const u32 r = m_run_raw, e = VLocal(6), zm = VLocal(7), n = VLocal(4);
+			const u32 n = VLocal(4);
 			if (!m_t_ok)
 			{
 				m_t = f.local(ValType::I32); // not m_j: a delay slot runs between JR's target read and its use
 				m_t_ok = true;
 			}
-			f.local_get(r);
-			Splat(0x7fffffffu);
-			SimdOp(S::V128And);
-			f.local_tee(e);
-			Splat(0x00800000u);
-			SimdOp(S::I32x4LtS);
-			f.local_tee(zm);
-			f.local_get(r);
-			f.i32_const(31);
-			SimdOp(S::I32x4ShrS);
-			SimdOp(S::I16x8NarrowI32x4S);
-			f.local_get(zm);
-			f.local_get(e);
-			Splat(0);
-			SimdOp(S::I32x4Ne);
-			SimdOp(S::V128And);
-			f.local_get(e);
-			Splat(0x7f7fffffu);
-			SimdOp(S::I32x4GtS);
-			SimdOp(S::I16x8NarrowI32x4S);
-			SimdOp(S::I8x16NarrowI16x8S); // bytes: zero xyzw, sign xyzw, underflow xyzw, overflow xyzw
+			VuFlagBytes(f, m_run_raw, VLocal(6), VLocal(7));
 			f.local_set(n);
 			// macflag = (macflag & ~0xffff) | mac; VI[MAC] = macflag
 			f.i32_const(0);
@@ -3709,8 +3687,8 @@ namespace
 						Splat(0x3f800000u + (o.sub << 23));
 						SimdOp(S::F32x4Mul);
 					}
-					// The conversion saturates by sign as floatToInt() does, but gives 0 for a NaN: made the largest
-					// number of its sign first. A clean operand has none, nor has its product.
+					// The conversion saturates by sign as floatToInt() does, but gives 0 for a NaN, so a NaN is
+					// first made the largest number of its sign. A clean operand has none, nor has its product.
 					if ((clean & dest) != dest)
 						VuSaturate(f);
 					SimdOp(S::I32x4TruncSatF32x4S);

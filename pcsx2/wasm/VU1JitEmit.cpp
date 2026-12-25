@@ -1346,35 +1346,8 @@ namespace VU1Jit
 
 		void Emitter::FlagBytes(u32 r)
 		{
-			// Per lane of the raw value: zero (exponent 0), sign, underflow (exponent 0, mantissa not 0), overflow
-			// (exponent 255) (VU_MAC_UPDATE). Bytes: zero xyzw, sign xyzw, underflow xyzw, overflow xyzw.
-			const u32 e = m_v[6], zm = m_v[7], n = m_v[4];
-			m_f.local_get(r);
-			Splat(EXP);
-			Simd(Simd::V128And);
-			m_f.local_set(e);
-			m_f.local_get(e);
-			Splat(0);
-			Simd(Simd::I32x4Eq);
-			m_f.local_tee(zm);
-			m_f.local_get(r);
-			m_f.i32_const(31);
-			Simd(Simd::I32x4ShrS);
-			Simd(Simd::I16x8NarrowI32x4S);
-			// underflow: zero and a mantissa
-			m_f.local_get(zm);
-			m_f.local_get(r);
-			Splat(0x007fffffu);
-			Simd(Simd::V128And);
-			Splat(0);
-			Simd(Simd::I32x4Eq);
-			Simd(Simd::V128AndNot);
-			m_f.local_get(e);
-			Splat(EXP);
-			Simd(Simd::I32x4Eq);
-			Simd(Simd::I16x8NarrowI32x4S);
-			Simd(Simd::I8x16NarrowI16x8S);
-			m_f.local_set(n);
+			VuFlagBytes(m_f, r, m_v[6], m_v[7]);
+			m_f.local_set(m_v[4]);
 		}
 
 		void Emitter::PushMac(u32 r, u32 x)
