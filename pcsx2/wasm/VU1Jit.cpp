@@ -1289,7 +1289,7 @@ void WasmVU1::Execute(u32 cycles)
 		return CpuIntVU1.Execute(cycles);
 
 	VU1Jit::ThreadState& t = VU1Jit::GetThreadState();
-	if (!t.Prepare())
+	if (!t.Prepare() || !VU1Jit::HasConstantVF0(VU1))
 		return CpuIntVU1.Execute(cycles);
 
 	if (VU1Jit::s_lockstep)

@@ -340,9 +340,9 @@ namespace VU1Jit
 				m_dx = m_f.local(ValType::I32);
 				m_de = m_f.local(ValType::I32);
 				m_splat = m_f.local(ValType::V128);
-				for (u32* l : {&m_pmac, &m_pstat, &m_pclip, &m_vmac, &m_vstat, &m_vclip, &m_lxstat, &m_axs})
+				for (u32* l : {&m_pmac, &m_pstat, &m_pclip, &m_vmac, &m_vstat, &m_vclip, &m_lxstat, &m_axs, &m_dstat})
 					*l = m_f.local(ValType::I32);
-				for (u32* l : {&m_pr, &m_lr, &m_amin, &m_amax, &m_aor, &m_aun})
+				for (u32* l : {&m_pr, &m_lr, &m_amin, &m_amax, &m_aor, &m_aun, &m_q, &m_dr})
 					*l = m_f.local(ValType::V128);
 				for (u32 i = 0; i < 4; i++)
 				{
@@ -752,7 +752,10 @@ namespace VU1Jit
 			void ForgetClean()
 			{
 				std::memset(m_clean, 0, sizeof(m_clean));
+				m_clean[0] = 0xf; // VF0 is always 0, 0, 0, 1
 				std::memset(m_cc, 0, sizeof(m_cc));
+				m_q_valid = false;
+				m_i_known = false;
 			}
 			void MakeClampedCopy(u32 r)
 			{
@@ -782,6 +785,12 @@ namespace VU1Jit
 			// local dst = vuDouble(VF[r].UL[lane]) in every lane.
 			void ClampedSplat(u32 r, u32 lane, u32 dst)
 			{
+				if (r == 0)
+				{
+					Splat(lane == 3 ? 0x3f800000u : 0);
+					m_f.local_set(dst);
+					return;
+				}
 				m_use.vf_fmac_read |= u64(1) << r;
 				if (m_clean[r] & (8 >> lane))
 					VFSplat(r, lane);
@@ -847,7 +856,9 @@ namespace VU1Jit
 				// All explicit: no raw value, the last write-back's low 4 bits are VI[STATUS]'s own.
 				m_f.local_get(m_vstat);
 				m_f.local_set(m_lxstat);
-				for (u32 l : {m_pr, m_lr})
+				Ld32(A(R.fdiv.statusflag));
+				m_f.local_set(m_dstat);
+				for (u32 l : {m_pr, m_lr, m_dr})
 				{
 					NeutralRaw();
 					m_f.local_set(l);
@@ -862,6 +873,7 @@ namespace VU1Jit
 				St32(A(R.VI[REG_MAC_FLAG]), [&] { PushMac(m_lr, m_vmac); });
 				St32(A(R.VI[REG_STATUS_FLAG]), [&] { PushVstat(); });
 				St32(A(R.VI[REG_CLIP_FLAG]), [&] { m_f.local_get(m_vclip); });
+				St32(A(R.fdiv.statusflag), [&] { PushStat(m_dr, m_dstat); });
 			}
 			// A raw value that sets no flag: 1.0 in every lane.
 			void NeutralRaw() { Splat(0x3f800000u); }
@@ -966,10 +978,11 @@ namespace VU1Jit
 			//   VI[MAC]: m_lr | m_vmac, the last entry written back. VI[STATUS] (VstatValue): m_vstat's bits 4-11,
 			//   the low 4 of the last entry written back (m_lr | m_lxstat), and as sticky bits the low 4 of every
 			//   entry written back since m_vstat was set, OR-ed as lane accumulators of the raw values (m_amin: the
-			//   minimum exponent, m_amax: the maximum, m_aor: the signs, m_aun: the minimum |x| - 1, under 0x7fffff
+			//   minimum |x|, m_amax: the maximum, m_aor: the signs, m_aun: the minimum |x| - 1, under 0x7fffff
 			//   for a denormal) and m_axs (the explicit low 4 bits).
 			u32 m_pmac, m_pstat, m_pclip, m_vmac, m_vstat, m_vclip; // LoadFlags
 			u32 m_pr, m_lr, m_lxstat, m_amin, m_amax, m_aor, m_aun, m_axs;
+			u32 m_dr, m_dstat; // the FDIV entry's statusflag: StatBits(m_dr) | m_dstat
 			u32 m_snap[4][3]; // per ring slot of the model: the FMAC entry's macflag, statusflag and clipflag
 			u32 m_snapr[4]; // ... and its raw result
 			u32 m_snapr_tmp[4];
@@ -1000,6 +1013,10 @@ namespace VU1Jit
 			u32 m_cc[ACC_INDEX + 1] = {}; // local index + 1 of a clamped copy, 0 if none
 			u32 m_vi[16] = {};
 			u32 m_splat = 0;
+			u32 m_q = 0; // vuDouble(VI[Q]) in every lane, while m_q_valid (compile time, as m_cc)
+			bool m_q_valid = false;
+			bool m_i_known = false; // VI[I] is m_i_value: set by an earlier instruction of the block
+			u32 m_i_value = 0;
 			u32 m_mem;
 		};
 
@@ -1301,29 +1318,25 @@ namespace VU1Jit
 		{
 			// vuDouble (VUops.cpp:443-459) with the overflow clamp on, and VU_MAC_UPDATE's result (VUflags.cpp:15-46):
 			// exponent 0 gives the signed zero, exponent 255 the signed maximum.
-			const u32 e = m_v[6], sgn = m_v[7];
+			// The overflow with integer compares on the sign-magnitude bits: as signed numbers, only the positive ones of
+			// exponent 255 are above 0x7f7fffff; as unsigned ones, only the negative ones are above 0xff7fffff.
+			const u32 sat = m_v[6];
 			m_f.local_get(v);
-			Splat(EXP);
-			Simd(Simd::V128And);
-			m_f.local_set(e);
-			m_f.local_get(v);
-			Splat(SIGN);
-			Simd(Simd::V128And);
-			m_f.local_tee(sgn);
 			Splat(0x7f7fffffu);
+			Simd(Simd::I32x4MinS);
+			Splat(0xff7fffffu);
+			Simd(Simd::I32x4MinU);
+			m_f.local_set(sat);
+			// exponent 0: only the sign stays
+			m_f.local_get(v);
+			Splat(0x7fffffffu);
+			Simd(Simd::V128And);
+			Splat(0x007fffffu);
+			Simd(Simd::I32x4GtS);
+			Splat(SIGN);
 			Simd(Simd::V128Or);
-			m_f.local_get(v);
-			m_f.local_get(e);
-			Splat(EXP);
-			Simd(Simd::I32x4Eq);
-			Simd(Simd::V128Bitselect); // exponent 255 ? sign | max : v
-			m_f.local_set(v);
-			m_f.local_get(sgn);
-			m_f.local_get(v);
-			m_f.local_get(e);
-			Splat(0);
-			Simd(Simd::I32x4Eq);
-			Simd(Simd::V128Bitselect); // exponent 0 ? sign : ...
+			m_f.local_get(sat);
+			Simd(Simd::V128And);
 			m_f.local_set(v);
 		}
 
@@ -1419,8 +1432,8 @@ namespace VU1Jit
 			m_f.i32_or();
 			// zero: an exponent 0 in some lane
 			m_f.local_get(m_amin);
-			Splat(0);
-			Simd(Simd::I32x4Eq);
+			Splat(0x00800000u);
+			Simd(Simd::I32x4LtU);
 			Simd(Simd::V128AnyTrue);
 			// sign
 			m_f.local_get(m_aor);
@@ -1441,7 +1454,7 @@ namespace VU1Jit
 			// overflow: an exponent 255
 			m_f.local_get(m_amax);
 			Splat(EXP);
-			Simd(Simd::I32x4Eq);
+			Simd(Simd::I32x4GeU);
 			Simd(Simd::V128AnyTrue);
 			m_f.i32_const(3);
 			m_f.i32_shl();
@@ -1487,7 +1500,7 @@ namespace VU1Jit
 			{
 				// (status & 0xFF0) | low4 | low4 << 6: the entry's flags go into the sticky accumulators.
 				m_f.local_get(r);
-				Splat(EXP);
+				Splat(0x7fffffffu);
 				Simd(Simd::V128And);
 				m_f.local_tee(m_v[4]);
 				m_f.local_get(m_amin);
@@ -1501,11 +1514,9 @@ namespace VU1Jit
 				m_f.local_get(m_aor);
 				Simd(Simd::V128Or);
 				m_f.local_set(m_aor);
-				m_f.local_get(r);
-				Splat(0x7fffffffu);
-				Simd(Simd::V128And);
-				Splat(1);
-				Simd(Simd::I32x4Sub);
+				m_f.local_get(m_v[4]);
+				Splat(0xffffffffu);
+				Simd(Simd::I32x4Add);
 				m_f.local_get(m_aun);
 				Simd(Simd::I32x4MinU);
 				m_f.local_set(m_aun);
@@ -1536,10 +1547,11 @@ namespace VU1Jit
 			if (p.info.fdiv_flushed)
 			{
 				St32(A(R.VI[REG_Q]), [&] { Ld32(A(R.fdiv.reg)); });
+				m_q_valid = false;
 				m_f.local_get(m_vstat);
 				m_f.i32_const(0xFCF);
 				m_f.i32_and();
-				Ld32(A(R.fdiv.statusflag));
+				m_f.local_get(m_dstat); // m_dr has none of these bits
 				m_f.i32_const(0xC30);
 				m_f.i32_and();
 				m_f.i32_or();
@@ -1555,10 +1567,11 @@ namespace VU1Jit
 			if (p.info.end_fdiv)
 			{
 				St32(A(R.VI[REG_Q]), [&] { Ld32(A(R.fdiv.reg)); });
+				m_q_valid = false;
 				m_f.local_get(m_vstat);
 				m_f.i32_const(0xFCF);
 				m_f.i32_and();
-				Ld32(A(R.fdiv.statusflag));
+				m_f.local_get(m_dstat); // m_dr has none of these bits
 				m_f.i32_const(0xC30);
 				m_f.i32_and();
 				m_f.i32_or();
@@ -1669,27 +1682,23 @@ namespace VU1Jit
 					if (ft == 0)
 						return true;
 					const u32 off = (p.ins.up == U::FTOI0) ? 0 : (p.ins.up == U::FTOI4) ? 4 : (p.ins.up == U::FTOI12) ? 12 : 15;
-					const u32 u = m_v[0], r = m_v[1];
+					const u32 r = m_v[1];
 					VF(fs);
 					if (off)
 					{
 						Splat(0x3f800000u + (off << 23));
 						Simd(Simd::F32x4Mul);
 					}
-					m_f.local_tee(u);
-					Splat(0x7fffffffu);
-					m_f.local_get(u);
-					m_f.i32_const(31);
-					Simd(Simd::I32x4ShrU);
-					Simd(Simd::I32x4Add); // the saturated value by sign
-					m_f.local_get(u);
+					// The conversion saturates by sign as floatToInt does, but gives 0 for a NaN: made the largest number
+					// of its sign first (Clamp()). A clean operand has none, nor has its product.
+					if ((m_clean[fs] & dest & 0xf) != (dest & 0xf))
+					{
+						Splat(0x7f7fffffu);
+						Simd(Simd::I32x4MinS);
+						Splat(0xff7fffffu);
+						Simd(Simd::I32x4MinU);
+					}
 					Simd(Simd::I32x4TruncSatF32x4S);
-					m_f.local_get(u);
-					Splat(EXP);
-					Simd(Simd::V128And);
-					Splat(0x4f000000u);
-					Simd(Simd::I32x4GeU);
-					Simd(Simd::V128Bitselect);
 					m_f.local_set(r);
 					SetVF(ft, r, dest);
 					m_out->native_ops++;
@@ -1710,7 +1719,7 @@ namespace VU1Jit
 						Simd(Simd::F32x4Mul);
 					}
 					m_f.local_set(r);
-					SetVF(ft, r, dest);
+					SetVF(ft, r, dest, 0xf); // 0, or at least 2^-15 and at most 2^31
 					m_out->native_ops++;
 					return true;
 				}
@@ -1819,6 +1828,14 @@ namespace VU1Jit
 							break;
 						case U::MAXi:
 						case U::MINIi:
+							if (m_i_known)
+							{
+								const u32 exp = m_i_value & EXP;
+								if (exp == EXP || (exp == 0 && (m_i_value & ~SIGN)))
+									clean = 0;
+								Splat(m_i_value);
+								break;
+							}
 							clean = 0;
 							m_f.i32_const(0);
 							m_f.simd_mem(Simd::V128Load32Splat, A(R.VI[REG_I]), 2);
@@ -1836,6 +1853,30 @@ namespace VU1Jit
 						}
 					}
 					m_f.local_set(b);
+					const bool clean_all = (clean & dest & 0xf) == (dest & 0xf);
+					// VF0's lanes are not negative: the two operands never both are.
+					const bool immediate = p.ins.up == U::MAXi || p.ins.up == U::MINIi;
+					if (fs == 0 || (immediate ? m_i_known && !(m_i_value & SIGN) : ft == 0))
+					{
+						m_f.local_get(a);
+						m_f.local_get(b);
+						Simd(max ? Simd::I32x4MaxS : Simd::I32x4MinS);
+						m_f.local_set(r);
+						SetVF(fd, r, dest, clean);
+						m_out->native_ops++;
+						return true;
+					}
+					if (clean_all)
+					{
+						// No NaN: the order of the bits is the order of the numbers, with -0 below +0 as in WebAssembly.
+						m_f.local_get(a);
+						m_f.local_get(b);
+						Simd(max ? Simd::F32x4Max : Simd::F32x4Min);
+						m_f.local_set(r);
+						SetVF(fd, r, dest, clean);
+						m_out->native_ops++;
+						return true;
+					}
 					// both negative ? (max ? min_s : max_s) : (max ? max_s : min_s)
 					m_f.local_get(a);
 					m_f.local_get(b);
@@ -1934,21 +1975,49 @@ namespace VU1Jit
 				ClampedVF(ft, dest, b);
 			else if (bc < 4)
 				ClampedSplat(ft, static_cast<u32>(bc), b);
-			else
+			else if (bc == 4 && m_i_known)
+			{
+				const u32 exp = m_i_value & EXP;
+				Splat(exp == 0 ? m_i_value & SIGN : exp == EXP ? (m_i_value & SIGN) | 0x7f7fffffu : m_i_value);
+				m_f.local_set(b);
+			}
+			else if (bc == 4)
 			{
 				m_f.i32_const(0);
-				m_f.simd_mem(Simd::V128Load32Splat, A(R.VI[(bc == 4) ? REG_I : REG_Q]), 2);
+				m_f.simd_mem(Simd::V128Load32Splat, A(R.VI[REG_I]), 2);
 				m_f.local_set(b);
 				Clamp(b);
 			}
+			else
+			{
+				if (!m_q_valid)
+				{
+					m_f.i32_const(0);
+					m_f.simd_mem(Simd::V128Load32Splat, A(R.VI[REG_Q]), 2);
+					m_f.local_set(m_q);
+					Clamp(m_q);
+					m_q_valid = true;
+				}
+				m_f.local_get(m_q);
+				m_f.local_set(b);
+			}
+			// A product with VF0's w is the clamped operand itself (no NaN is left in it).
+			const bool times_one = ft == 0 && bc == 3;
 			if (k == MADD || k == MSUB)
 			{
 				ClampedVF(ACC_INDEX, dest, c);
 				m_f.local_get(c);
 				m_f.local_get(a);
-				m_f.local_get(b);
-				Simd(Simd::F32x4Mul);
+				if (!times_one)
+				{
+					m_f.local_get(b);
+					Simd(Simd::F32x4Mul);
+				}
 				Simd(k == MADD ? Simd::F32x4Add : Simd::F32x4Sub);
+			}
+			else if (k == MUL && times_one)
+			{
+				m_f.local_get(a);
 			}
 			else
 			{
@@ -2027,22 +2096,26 @@ namespace VU1Jit
 			switch (p.ins.lo)
 			{
 				case L::MOVE:
+				{
 					if (ft == 0 || dest == 0)
 						return true;
+					const u32 clean = m_clean[fs];
 					VF(fs);
 					m_f.local_set(v);
-					SetVF(ft, v, dest);
+					SetVF(ft, v, dest, clean);
 					m_out->native_ops++;
 					return true;
+				}
 				case L::MR32:
 				{
 					if (ft == 0)
 						return true;
 					static constexpr u8 rot[16] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3};
+					const u32 clean = m_clean[fs];
 					VF(fs);
 					m_f.shuffle1(rot, v);
 					m_f.local_set(v);
-					SetVF(ft, v, dest);
+					SetVF(ft, v, dest, ((clean << 1) | (clean >> 3)) & 0xf);
 					m_out->native_ops++;
 					return true;
 				}
@@ -2744,12 +2817,16 @@ namespace VU1Jit
 			{
 				Upper(p, delta);
 				St32c(A(R.VI[REG_I]), p.ins.lower);
+				m_i_known = true;
+				m_i_value = p.ins.lower;
 			}
 			else
 			{
 				// The upper op's result is hidden from the lower op (VU1microInterp.cpp:130-185).
 				const u32 old_vf = info.old_vf;
 				const bool lower = info.lower_runs;
+				const u8 old_clean = m_clean[old_vf];
+				u8 new_clean = 0;
 				if (lower && old_vf)
 				{
 					VF(old_vf);
@@ -2770,6 +2847,7 @@ namespace VU1Jit
 						m_use.vf_written |= u64(1) << old_vf; // the lower op's helper must find the old value in memory
 						m_f.local_get(m_hs);
 						m_f.local_set(VFLocal(old_vf));
+						new_clean = std::exchange(m_clean[old_vf], old_clean);
 					}
 					if (info.old_clip)
 					{
@@ -2783,6 +2861,7 @@ namespace VU1Jit
 					{
 						m_f.local_get(m_hn);
 						m_f.local_set(VFLocal(old_vf));
+						m_clean[old_vf] = new_clean;
 					}
 					if (info.old_clip)
 					{
@@ -2808,7 +2887,10 @@ namespace VU1Jit
 			if (info.fdiv_added)
 			{
 				St32(A(R.fdiv.reg), [&] { Ld32(A(R.q)); });
-				St32(A(R.fdiv.statusflag), [&] { PushStat(m_pr, m_pstat); });
+				m_f.local_get(m_pr);
+				m_f.local_set(m_dr);
+				m_f.local_get(m_pstat);
+				m_f.local_set(m_dstat);
 			}
 			if (info.efu_added)
 				St32(A(R.efu.reg), [&] { Ld32(A(R.p)); });

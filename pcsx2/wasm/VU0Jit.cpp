@@ -397,7 +397,7 @@ namespace VU0Jit
 	void State::Execute(u32 cycles)
 	{
 		// Settings generated code depends on (VU1JitEmit.cpp): both overflow clamps, the ADDi hack, the memory.
-		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable)
+		if (!EmuConfig.Cpu.Recompiler.vu0Overflow || !EmuConfig.Cpu.Recompiler.vu1Overflow || !m_usable || !HasConstantVF0(VU0))
 			return CpuIntVU0.Execute(cycles);
 		if (m_key_micro != reinterpret_cast<uptr>(VU0.Micro) || m_key_overflow != EmuConfig.Cpu.Recompiler.vu0Overflow ||
 			m_key_hack != EmuConfig.Gamefixes.VuAddSubHack)

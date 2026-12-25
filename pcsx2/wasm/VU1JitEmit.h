@@ -139,6 +139,13 @@ namespace VU1Jit
 	// with g_vu0_slices, as CompiledBlock.
 	bool CompileModule(int vu, u32 pc, const Signature& sig, const ModuleSource& source, CompiledModule* out);
 
+	// Generated code takes VF0 for the constant the hardware has there. Nothing but a store through VU0's mapping of VU1's
+	// registers can change it here; the dispatchers then leave the program to the interpreter.
+	inline bool HasConstantVF0(const VURegs& R)
+	{
+		return R.VF[0].UD[0] == 0 && R.VF[0].UD[1] == (u64(0x3f800000) << 32);
+	}
+
 	// After generated code returned exit x: writes the timing state, TPC and the control state. base is VU1.cycle at
 	// the entry.
 	void ApplyExit(VURegs& R, const BlockExit& x, u64 base);
