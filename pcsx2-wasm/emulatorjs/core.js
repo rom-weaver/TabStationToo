@@ -44,6 +44,7 @@
 
 	const log = (text) => console.log(`[tabstationtoo] ${text}`);
 	const PERF_MS = 5000;
+	const FPS_MS = 1000;
 	// pcsx2web_perf_ring() in Main.cpp: records of doubles, one per vsync. The busy and compile times are cumulative.
 	const PERF_RECORDS = 8192, PERF_FIELDS = 12;
 	const PERF = { WALL: 1, EE: 2, GS: 3, VU1: 4, COMPILE: 5, PIPELINES: 7, RATE: 8 };
@@ -56,6 +57,7 @@
 		const disc = { worker: null, calls: new Map(), next: 1, path: '' };
 		const card = { request: 0, timer: 0, dirty: false, loading: false, delivered: null };
 		const pad = { waiting: new Map(), timer: 0 };
+		const fpsCounter = { label: null, timer: 0 };
 		const host = window.EJS_tabStationToo || {};
 		const cardDelivered = new Promise((done) => (card.delivered = done));
 		let memory = null;
@@ -116,6 +118,34 @@
 			return Array.from(new Float64Array(memory.buffer, at, PERF_FIELDS));
 		}
 
+		const fpsBetween = (from, to, frames) => frames * 1000 / (to[PERF.WALL] - from[PERF.WALL]);
+
+		function hideFps() {
+			clearInterval(fpsCounter.timer);
+			if (fpsCounter.label)
+				fpsCounter.label.remove();
+			fpsCounter.label = null;
+		}
+
+		// EmulatorJS leaves its FPS setting to RetroArch, which draws the number in the picture's corner.
+		function showFps() {
+			hideFps();
+			const label = document.createElement('div');
+			label.style.cssText = 'position:absolute;top:4px;left:4px;z-index:2;padding:0 4px;pointer-events:none;'
+				+ 'font:14px/1.4 monospace;color:#fff;background:rgba(0,0,0,.6)';
+			label.textContent = 'FPS: --';
+			canvas.parentElement.appendChild(label);
+			fpsCounter.label = label;
+			let last = M._pcsx2web_perf_written() >>> 0;
+			fpsCounter.timer = setInterval(() => {
+				const written = M._pcsx2web_perf_written() >>> 0;
+				const frames = written - last;
+				if (last > 0 && frames >= 0 && frames < PERF_RECORDS)
+					label.textContent = `FPS: ${(frames && fpsBetween(perfRecord(last - 1), perfRecord(written - 1), frames)).toFixed(1)}`;
+				last = written;
+			}, FPS_MS);
+		}
+
 		// Prints a speed line every few seconds of play. rom-weaver's app log records it.
 		function reportPerf() {
 			let last = M._pcsx2web_perf_written() >>> 0;
@@ -128,7 +158,7 @@
 					const from = perfRecord(last - 1), to = perfRecord(written - 1);
 					const change = (field) => to[field] - from[field];
 					const perFrame = (field) => (change(field) / frames).toFixed(1);
-					const fps = frames * 1000 / change(PERF.WALL);
+					const fps = fpsBetween(from, to, frames);
 					console.log(`[tabstationtoo-perf] speed ${Math.round(fps / to[PERF.RATE] * 100)}% `
 						+ `(${fps.toFixed(1)} of ${to[PERF.RATE].toFixed(1)} fps), busy ms/frame EE ${perFrame(PERF.EE)} `
 						+ `GS ${perFrame(PERF.GS)} VU1 ${perFrame(PERF.VU1)}, compiled ${Math.round(change(PERF.COMPILE))} ms, `
@@ -323,6 +353,8 @@
 		}
 
 		function setOption(name, value) {
+			if (name === 'fps')
+				return value === 'show' ? showFps() : hideFps();
 			const number = OPTIONS[name] && OPTIONS[name][value];
 			if (number === undefined)
 				return;
@@ -410,6 +442,7 @@
 				M.resumeMainLoop = nothing;
 				M.abort = () => {
 					closed = true;
+					hideFps();
 					M._pcsx2web_stop();
 					if (disc.worker)
 						disc.worker.terminate();
