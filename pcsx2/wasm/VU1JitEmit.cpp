@@ -7,6 +7,7 @@
 
 #include "MTVU.h"
 #include "VUops.h"
+#include "VuEmit.h"
 #include "WasmEmitter.h"
 #include "WasmJitRuntime.h"
 
@@ -908,6 +909,8 @@ namespace VU1Jit
 			void Flushes(const Plan& p);
 			void FmacWriteback(u32 slot, int flagreg);
 			void KickCatchUp(u32 delta);
+			u32 PushI(); // I in every lane; returns the lanes known to need no clamp
+			void MinMax(const Plan& p); // MAX and MINI, all forms
 			bool Upper(const Plan& p, u32 delta);
 			bool Lower(const Plan& p, u32 delta);
 			void Backup(const Plan& p);
@@ -1316,27 +1319,8 @@ namespace VU1Jit
 
 		void Emitter::Clamp(u32 v)
 		{
-			// vuDouble (VUops.cpp:443-459) with the overflow clamp on, and VU_MAC_UPDATE's result (VUflags.cpp:15-46):
-			// exponent 0 gives the signed zero, exponent 255 the signed maximum.
-			// The overflow with integer compares on the sign-magnitude bits: as signed numbers, only the positive ones of
-			// exponent 255 are above 0x7f7fffff; as unsigned ones, only the negative ones are above 0xff7fffff.
-			const u32 sat = m_v[6];
 			m_f.local_get(v);
-			Splat(0x7f7fffffu);
-			Simd(Simd::I32x4MinS);
-			Splat(0xff7fffffu);
-			Simd(Simd::I32x4MinU);
-			m_f.local_set(sat);
-			// exponent 0: only the sign stays
-			m_f.local_get(v);
-			Splat(0x7fffffffu);
-			Simd(Simd::V128And);
-			Splat(0x007fffffu);
-			Simd(Simd::I32x4GtS);
-			Splat(SIGN);
-			Simd(Simd::V128Or);
-			m_f.local_get(sat);
-			Simd(Simd::V128And);
+			VuClamp(m_f, m_v[6]);
 			m_f.local_set(v);
 		}
 
@@ -1629,6 +1613,77 @@ namespace VU1Jit
 			return enabled;
 		}
 
+		u32 Emitter::PushI()
+		{
+			if (!m_i_known)
+			{
+				m_f.i32_const(0);
+				m_f.simd_mem(Simd::V128Load32Splat, A(R.VI[REG_I]), 2);
+				return 0;
+			}
+			Splat(m_i_value);
+			const u32 exp = m_i_value & EXP;
+			const bool denormal = exp == 0 && (m_i_value & ~SIGN);
+			return exp == EXP || denormal ? 0 : 0xf;
+		}
+
+		void Emitter::MinMax(const Plan& p)
+		{
+			// applyMinMax / applyMinMaxBroadcast with fp_max / fp_min (VUops.cpp:788-842): signed integer
+			// compares of the raw bits, reversed when both are negative. No flags; fd 0 writes nothing.
+			const u32 code = p.ins.upper;
+			const u32 fd = (code >> 6) & 0x1f, fs = (code >> 11) & 0x1f, ft = (code >> 16) & 0x1f;
+			const u32 dest = (code >> 21) & 0xf;
+			if (fd == 0)
+				return;
+			bool max = false;
+			int bc = -1; // 0-3 lane of ft, 4 I, -1 vector
+			switch (p.ins.up)
+			{
+				case U::MAX: max = true; break;
+				case U::MAXx: max = true; bc = 0; break;
+				case U::MAXy: max = true; bc = 1; break;
+				case U::MAXz: max = true; bc = 2; break;
+				case U::MAXw: max = true; bc = 3; break;
+				case U::MAXi: max = true; bc = 4; break;
+				case U::MINIx: bc = 0; break;
+				case U::MINIy: bc = 1; break;
+				case U::MINIz: bc = 2; break;
+				case U::MINIw: bc = 3; break;
+				case U::MINIi: bc = 4; break;
+				default: break; // MINI
+			}
+			const u32 a = m_v[0], b = m_v[1], r = m_v[3];
+			VF(fs);
+			m_f.local_set(a);
+			// Each result lane is one of its operands' lanes: clean where both are (Clean).
+			u32 clean = m_clean[ft];
+			bool negative = ft != 0; // whether a lane of ft or I can be: VF0's are not
+			if (bc == 4)
+			{
+				clean = PushI();
+				negative = !m_i_known || (m_i_value & SIGN);
+			}
+			else if (bc >= 0)
+			{
+				clean = (clean & (8 >> bc)) ? 0xf : 0;
+				VFSplat(ft, static_cast<u32>(bc));
+			}
+			else
+				VF(ft);
+			m_f.local_set(b);
+			clean &= m_clean[fs];
+			if (fs == 0 || !negative)
+				VuBoth(m_f, a, b, max ? Simd::I32x4MaxS : Simd::I32x4MinS);
+			else if ((clean & dest) == dest) // no NaN: the numbers' order is the bits', with -0 below +0 as in WebAssembly
+				VuBoth(m_f, a, b, max ? Simd::F32x4Max : Simd::F32x4Min);
+			else
+				VuMinMax(m_f, a, b, max);
+			m_f.local_set(r);
+			SetVF(fd, r, dest, clean);
+			m_out->native_ops++;
+		}
+
 		bool Emitter::Upper(const Plan& p, u32 delta)
 		{
 			if ((DebugMask() & 1) && p.ins.up != U::NOP)
@@ -1690,14 +1745,9 @@ namespace VU1Jit
 						Simd(Simd::F32x4Mul);
 					}
 					// The conversion saturates by sign as floatToInt does, but gives 0 for a NaN: made the largest number
-					// of its sign first (Clamp()). A clean operand has none, nor has its product.
+					// of its sign first. A clean operand has none, nor has its product.
 					if ((m_clean[fs] & dest & 0xf) != (dest & 0xf))
-					{
-						Splat(0x7f7fffffu);
-						Simd(Simd::I32x4MinS);
-						Splat(0xff7fffffu);
-						Simd(Simd::I32x4MinU);
-					}
+						VuSaturate(m_f);
 					Simd(Simd::I32x4TruncSatF32x4S);
 					m_f.local_set(r);
 					SetVF(ft, r, dest);
@@ -1808,91 +1858,7 @@ namespace VU1Jit
 				case U::MINIw:
 				case U::MINIi:
 				{
-					// applyMinMax / applyMinMaxBroadcast with fp_max / fp_min (VUops.cpp:788-842): signed integer
-					// compares of the raw bits, reversed when both are negative. No flags; fd 0 writes nothing.
-					if (fd == 0)
-						return true;
-					const bool max = p.ins.up == U::MAX || p.ins.up == U::MAXx || p.ins.up == U::MAXy ||
-					                 p.ins.up == U::MAXz || p.ins.up == U::MAXw || p.ins.up == U::MAXi;
-					const u32 a = m_v[0], b = m_v[1], r = m_v[3];
-					// Each result lane is one of its operands' lanes: clean where both are (Clean).
-					u32 clean = m_clean[fs];
-					VF(fs);
-					m_f.local_set(a);
-					switch (p.ins.up)
-					{
-						case U::MAX:
-						case U::MINI:
-							clean &= m_clean[ft];
-							VF(ft);
-							break;
-						case U::MAXi:
-						case U::MINIi:
-							if (m_i_known)
-							{
-								const u32 exp = m_i_value & EXP;
-								if (exp == EXP || (exp == 0 && (m_i_value & ~SIGN)))
-									clean = 0;
-								Splat(m_i_value);
-								break;
-							}
-							clean = 0;
-							m_f.i32_const(0);
-							m_f.simd_mem(Simd::V128Load32Splat, A(R.VI[REG_I]), 2);
-							break;
-						default:
-						{
-							const u32 lane = (p.ins.up == U::MAXx || p.ins.up == U::MINIx) ? 0 :
-							                 (p.ins.up == U::MAXy || p.ins.up == U::MINIy) ? 1 :
-							                 (p.ins.up == U::MAXz || p.ins.up == U::MINIz) ? 2 :
-							                                                                 3;
-							if (!(m_clean[ft] & (8 >> lane)))
-								clean = 0;
-							VFSplat(ft, lane);
-							break;
-						}
-					}
-					m_f.local_set(b);
-					const bool clean_all = (clean & dest & 0xf) == (dest & 0xf);
-					// VF0's lanes are not negative: the two operands never both are.
-					const bool immediate = p.ins.up == U::MAXi || p.ins.up == U::MINIi;
-					if (fs == 0 || (immediate ? m_i_known && !(m_i_value & SIGN) : ft == 0))
-					{
-						m_f.local_get(a);
-						m_f.local_get(b);
-						Simd(max ? Simd::I32x4MaxS : Simd::I32x4MinS);
-						m_f.local_set(r);
-						SetVF(fd, r, dest, clean);
-						m_out->native_ops++;
-						return true;
-					}
-					if (clean_all)
-					{
-						// No NaN: the order of the bits is the order of the numbers, with -0 below +0 as in WebAssembly.
-						m_f.local_get(a);
-						m_f.local_get(b);
-						Simd(max ? Simd::F32x4Max : Simd::F32x4Min);
-						m_f.local_set(r);
-						SetVF(fd, r, dest, clean);
-						m_out->native_ops++;
-						return true;
-					}
-					// both negative ? (max ? min_s : max_s) : (max ? max_s : min_s)
-					m_f.local_get(a);
-					m_f.local_get(b);
-					Simd(max ? Simd::I32x4MinS : Simd::I32x4MaxS);
-					m_f.local_get(a);
-					m_f.local_get(b);
-					Simd(max ? Simd::I32x4MaxS : Simd::I32x4MinS);
-					m_f.local_get(a);
-					m_f.local_get(b);
-					Simd(Simd::V128And);
-					m_f.i32_const(31);
-					Simd(Simd::I32x4ShrS);
-					Simd(Simd::V128Bitselect);
-					m_f.local_set(r);
-					SetVF(fd, r, dest, clean);
-					m_out->native_ops++;
+					MinMax(p);
 					return true;
 				}
 				case U::OPMULA:

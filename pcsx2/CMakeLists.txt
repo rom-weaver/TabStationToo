@@ -1132,6 +1132,7 @@ set(pcsx2wasmHeaders
 	wasm/EEJit.h
 	wasm/IopJit.h
 	wasm/RegCache.h
+	wasm/VuEmit.h
 	wasm/WasmEmitter.h
 	wasm/WasmOffsets.h
 	wasm/WasmJitRuntime.h
