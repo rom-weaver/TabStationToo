@@ -12,9 +12,9 @@ namespace WasmJit
 {
 	inline void VuSplat(Function& f, u32 v) { f.v128_pooled_i32x4(v, v, v, v); }
 
-	// The lanes on the stack with exponent 255 made the largest number of their sign, by integer compares on the
-	// sign-magnitude bits: as signed numbers, only the positive ones of exponent 255 are above 0x7f7fffff; as
-	// unsigned ones, only the negative ones are above 0xff7fffff.
+	// Makes the lanes of exponent 255 on the stack the largest number of their sign, by integer compares of the bits.
+	// As signed integers, only the positive ones are above 0x7f7fffff. As unsigned ones, only the negative ones are
+	// above 0xff7fffff.
 	inline void VuSaturate(Function& f)
 	{
 		VuSplat(f, 0x7f7fffffu);
@@ -38,6 +38,34 @@ namespace WasmJit
 		VuSplat(f, 0x80000000u);
 		f.simd(Simd::V128Or);
 		f.simd(Simd::V128And);
+	}
+
+	// Per lane of the raw result in v128 local r, a byte each for zero (exponent 0), sign, underflow (exponent 0,
+	// mantissa not 0) and overflow (exponent 255), as VU_MAC_UPDATE (VUflags.cpp) tells them. Leaves the bytes on the
+	// stack: zero xyzw, sign xyzw, underflow xyzw, overflow xyzw. `abs` and `zero`: v128 locals to use.
+	inline void VuFlagBytes(Function& f, u32 r, u32 abs, u32 zero)
+	{
+		f.local_get(r);
+		VuSplat(f, 0x7fffffffu);
+		f.simd(Simd::V128And);
+		f.local_tee(abs);
+		VuSplat(f, 0x00800000u);
+		f.simd(Simd::I32x4LtS);
+		f.local_tee(zero);
+		f.local_get(r);
+		f.i32_const(31);
+		f.simd(Simd::I32x4ShrS);
+		f.simd(Simd::I16x8NarrowI32x4S);
+		f.local_get(zero);
+		f.local_get(abs);
+		VuSplat(f, 0);
+		f.simd(Simd::I32x4Ne);
+		f.simd(Simd::V128And);
+		f.local_get(abs);
+		VuSplat(f, 0x7f7fffffu);
+		f.simd(Simd::I32x4GtS);
+		f.simd(Simd::I16x8NarrowI32x4S);
+		f.simd(Simd::I8x16NarrowI16x8S);
 	}
 
 	// `op` of v128 locals a and b.
