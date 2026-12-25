@@ -31,7 +31,7 @@ namespace WasmJit
 		} \
 	} while (0)
 
-	// Up to 64 registers of one type (I32 or I64) at the wasm addresses addr(r).
+	// Up to 64 registers of one type (I32, I64 or F32) at the wasm addresses addr(r); those of `i32_regs` are I32.
 	class RegCache
 	{
 	public:
@@ -44,11 +44,12 @@ namespace WasmJit
 
 		using AddrFn = u32 (*)(u32);
 
-		RegCache(Function& f, ValType type, u32 count, AddrFn addr)
+		RegCache(Function& f, ValType type, u32 count, AddrFn addr, u64 i32_regs = 0)
 			: m_f(f)
 			, m_type(type)
 			, m_count(count)
 			, m_addr(addr)
+			, m_i32_regs(i32_regs)
 		{
 		}
 
@@ -89,8 +90,10 @@ namespace WasmJit
 				return;
 			m_f.i32_const(0);
 			m_f.local_get(Local(r));
-			if (m_type == ValType::I64)
+			if (Type(r) == ValType::I64)
 				m_f.i64_store(m_addr(r));
+			else if (Type(r) == ValType::F32)
+				m_f.f32_store(m_addr(r));
 			else
 				m_f.i32_store(m_addr(r));
 			m_s.dirty &= ~Bit(r);
@@ -124,11 +127,12 @@ namespace WasmJit
 		static u64 Bit(u32 r) { return 1ull << r; }
 
 	private:
+		ValType Type(u32 r) const { return (m_i32_regs & Bit(r)) ? ValType::I32 : m_type; }
 		u32 Local(u32 r)
 		{
 			if (!(m_has_local & Bit(r)))
 			{
-				m_local[r] = m_f.local(m_type);
+				m_local[r] = m_f.local(Type(r));
 				m_has_local |= Bit(r);
 			}
 			return m_local[r];
@@ -136,8 +140,10 @@ namespace WasmJit
 		void EmitLoad(u32 r)
 		{
 			m_f.i32_const(0);
-			if (m_type == ValType::I64)
+			if (Type(r) == ValType::I64)
 				m_f.i64_load(m_addr(r));
+			else if (Type(r) == ValType::F32)
+				m_f.f32_load(m_addr(r));
 			else
 				m_f.i32_load(m_addr(r));
 		}
@@ -146,6 +152,7 @@ namespace WasmJit
 		ValType m_type;
 		u32 m_count;
 		AddrFn m_addr;
+		u64 m_i32_regs;
 		State m_s;
 		u64 m_has_local = 0;
 		u32 m_local[64] = {};

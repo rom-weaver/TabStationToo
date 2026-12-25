@@ -338,6 +338,10 @@ namespace WasmJit
 		void f32_mul() { op(0x94); }
 		void f32_div() { op(0x95); }
 		void f32_sqrt() { op(0x91); }
+		void f32_abs() { op(0x8b); }
+		void f32_neg() { op(0x8c); }
+		void f32_min() { op(0x96); }
+		void f32_max() { op(0x97); }
 		void i32_wrap_i64() { op(0xa7); }
 		void i64_extend_i32_u() { op(0xad); }
 		void i32_reinterpret_f32() { op(0xbc); }
