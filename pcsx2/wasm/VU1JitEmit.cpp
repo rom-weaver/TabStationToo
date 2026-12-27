@@ -3326,11 +3326,26 @@ namespace VU1Jit
 		return true;
 	}
 
-	bool CompileModule(int vu, u32 pc, const Signature& sig, const ModuleSource& source, CompiledModule* out)
+	// JavaScriptCore never optimizes a function whose body is over 100,000 bytes (maximumOMGCandidateCost): it stays
+	// in the baseline tier, about 2.5 times slower here. Ape Escape 2's modules passed that. A module over the cap is
+	// built again with fewer blocks; those left out get modules of their own when the program reaches them.
+	static constexpr size_t MODULE_BYTES_JSC = 50000;
+
+	size_t ModuleByteCap()
+	{
+		static const size_t cap = [] {
+			const char* v = std::getenv("VU1JIT_MAXBYTES"); // for comparisons; 0: no cap
+			if (v)
+				return static_cast<size_t>(std::strtoul(v, nullptr, 10));
+			return WasmJit::IsJavaScriptCore() ? MODULE_BYTES_JSC : size_t(0);
+		}();
+		return cap;
+	}
+
+	static bool CompileModuleUpTo(int vu, u32 pc, const Signature& sig, const ModuleSource& source, u32 max_blocks,
+		u32 max_instrs, CompiledModule* out)
 	{
 		*out = {};
-		const u32 max_blocks = vu ? MODULE_BLOCKS : MODULE_BLOCKS0;
-		const u32 max_instrs = vu ? MODULE_INSTRS : MODULE_INSTRS0;
 		std::vector<BlockPlan> blocks(1);
 		if (!PlanBlock(vu, pc, sig, &blocks[0]))
 			return false;
@@ -3519,5 +3534,22 @@ namespace VU1Jit
 				out->edges += s >= 0;
 		}
 		return true;
+	}
+
+	bool CompileModule(int vu, u32 pc, const Signature& sig, const ModuleSource& source, CompiledModule* out)
+	{
+		u32 max_blocks = vu ? MODULE_BLOCKS : MODULE_BLOCKS0;
+		const u32 max_instrs = vu ? MODULE_INSTRS : MODULE_INSTRS0;
+		const size_t cap = ModuleByteCap();
+		for (;;)
+		{
+			if (!CompileModuleUpTo(vu, pc, sig, source, max_blocks, max_instrs, out))
+				return false;
+			const u32 blocks = static_cast<u32>(out->blocks.size());
+			if (!cap || out->wasm.size() <= cap || blocks <= 1)
+				return true;
+			// In proportion to the size, a little under it, as blocks differ.
+			max_blocks = std::clamp<u32>(static_cast<u32>(u64(blocks) * cap * 9 / (u64(out->wasm.size()) * 10)), 1, blocks - 1);
+		}
 	}
 } // namespace VU1Jit

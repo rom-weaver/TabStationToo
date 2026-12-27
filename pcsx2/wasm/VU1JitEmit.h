@@ -138,6 +138,8 @@ namespace VU1Jit
 	// CompiledModule::Block::last_start is then what the dispatcher tests before it enters the block: first_need
 	// with g_vu0_slices, as CompiledBlock.
 	bool CompileModule(int vu, u32 pc, const Signature& sig, const ModuleSource& source, CompiledModule* out);
+	// The most bytes of wasm a module of several blocks may have, or 0 for no cap.
+	size_t ModuleByteCap();
 
 	// Generated code takes VF0 for the constant the hardware has there. Nothing but a store through VU0's mapping of VU1's
 	// registers can change it here; the dispatchers then leave the program to the interpreter.

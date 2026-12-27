@@ -224,6 +224,7 @@ namespace VU1Jit
 			u64 chain_exits;
 			u32 generation;
 			u32 jump_targets;
+			size_t wasm_bytes;
 		};
 
 		// A block of a module, listed per entry PC: the dispatcher can start the module's function at any of them.
@@ -352,6 +353,7 @@ namespace VU1Jit
 			u64 m_jumps = 0; // block exits at JR/JALR
 			u64 m_blocks_compiled = 0;
 			u64 m_module_edges = 0; // block exits that go to a block of their module
+			size_t m_largest_module = 0; // bytes of wasm
 			u64 m_merges = 0;
 			double m_merge_ms = 0;
 			u32 m_epoch = 1; // changes whenever a Program may have gone or become stale (chained exits)
@@ -691,6 +693,7 @@ namespace VU1Jit
 			m_compiles++;
 			m_blocks_compiled += cm.blocks.size();
 			m_module_edges += cm.edges;
+			m_largest_module = std::max(m_largest_module, cm.wasm.size());
 			m_native_ops += cm.native_ops;
 			m_helper_ops += cm.helper_ops;
 		}
@@ -698,6 +701,7 @@ namespace VU1Jit
 		// Every block is an entry for the dispatcher, the module's entry block first.
 		Module* raw = m.get();
 		raw->jump_targets = JumpTargetCount(raw);
+		raw->wasm_bytes = cm.wasm.size();
 		m_modules.push_back(std::move(m));
 		Program* entry = nullptr;
 		for (u32 k = 0; k < cm.blocks.size(); k++)
@@ -752,6 +756,9 @@ namespace VU1Jit
 		// A merged module again only for targets its jumps learned since: the rest it could hold, it holds.
 		if (m->generation > 0 && JumpTargetCount(m) <= m->jump_targets)
 			return false;
+		// A module near the byte cap has no room for another one: the merged module would leave out blocks of its own.
+		if (const size_t cap = ModuleByteCap(); cap && m->wasm_bytes > cap / 4 * 3)
+			return false;
 		static const bool testing = std::getenv("VU1JIT_MERGE_EXITS") != nullptr; // the fuzzer: every merge it can make
 		const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_started).count();
 		return testing || m_merge_ms < MERGE_BUDGET_MS + MERGE_BUDGET_SHARE * elapsed;
@@ -778,6 +785,16 @@ namespace VU1Jit
 		ModuleSource source;
 		source.jump_targets = &JumpTargets;
 		source.ctx = this;
+		// Its own blocks (a merged module started from several roots), so that the new one holds them all and replaces
+		// it. First, as the last roots are left out over a cap. It is not merged again in any case.
+		for (size_t k = 1; k < old->ranges.size(); k++)
+		{
+			if (!old->entries[k])
+				continue; // entered in a delay slot: reached from the others
+			const std::pair<u32, Signature> root(old->ranges[k].start, old->sigs[k]);
+			if (std::find(source.roots.begin(), source.roots.end(), root) == source.roots.end())
+				source.roots.push_back(root);
+		}
 		// The modules it goes to become one with it (their entries are roots), so that code is compiled into one
 		// module only: copies of hot code in several modules would cost instruction cache.
 		const auto add_root = [&](u32 tpc, const Signature& tsig) {
@@ -800,16 +817,6 @@ namespace VU1Jit
 				for (const u32 t : slot.jump->targets)
 					add_root(t & VU1_PROGMASK, x.sig);
 			}
-		}
-		// And its own blocks (a merged module started from several roots), so that the new one holds them all and
-		// replaces it. It is not merged again in any case.
-		for (size_t k = 1; k < old->ranges.size(); k++)
-		{
-			if (!old->entries[k])
-				continue; // entered in a delay slot: reached from the others
-			const std::pair<u32, Signature> root(old->ranges[k].start, old->sigs[k]);
-			if (std::find(source.roots.begin(), source.roots.end(), root) == source.roots.end())
-				source.roots.push_back(root);
 		}
 		old->generation = MAX_MERGES;
 		if (!CompileModule(1, pc, sig, source, &cm))
@@ -1158,11 +1165,11 @@ namespace VU1Jit
 		for (const std::unique_ptr<Jump>& j : m_jumps_learned)
 			learned += j->targets.size();
 		Console.WriteLn(fmt::format("VU1 JIT: {} executes, {} modules compiled ({} blocks, {} exits to a block of their module; "
-									"{:.1f} ms, {} of them merges of {:.1f} ms), {} modules and {} blocks listed, {} dropped (versions "
+									"{:.1f} ms, {} of them merges of {:.1f} ms; at most {} bytes), {} modules and {} blocks listed, {} dropped (versions "
 									"per PC and merges), {} flushes; {} jump targets learned; {} entries into generated code, {} bad "
 									"returns; {} instructions, {} of them on the interpreter; exits: {} ({} of the block exits at "
 									"JR/JALR); {} lookups refused for the pipeline state; {} EE-thread Clears",
-			m_executes, m_compiles, m_blocks_compiled, m_module_edges, m_compile_ms + m_merge_ms, m_merges, m_merge_ms, m_modules.size(),
+			m_executes, m_compiles, m_blocks_compiled, m_module_edges, m_compile_ms + m_merge_ms, m_merges, m_merge_ms, m_largest_module, m_modules.size(),
 			m_programs.size(), m_dropped, m_flushes, learned, m_entries, m_bad_runs, m_instructions, m_fallback_steps,
 			exits.empty() ? "none" : exits, m_jumps, m_refused, CpuWasmVU1.GetEEThreadClears()));
 		Console.WriteLn(fmt::format("VU1 JIT: {} instructions in generated code ({:.2f}%), compiled ops {} native, {} through helpers; "
