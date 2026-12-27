@@ -28,6 +28,9 @@ VU1 program is a paired, software-pipelined vertex loop):
   committed MAC, status and clip flags and the FMAC entries' flag snapshots live in wasm locals; memory gets them at
   every exit and around calls to op bodies, which reload them after. Each block is emitted twice, the first time to
   record the registers it uses. With the values in locals, TurboFan drops the flag work that nothing observes.
+  On JavaScriptCore the registers' locals live for one block only (`BlockRegs()`): each block loads those it uses
+  and stores those it wrote where it is left. Kept across a module they are all live in every block, and that
+  engine spills most of them. The flags stay in locals across the module.
 - **Clean operands** (§13, step 3): operand clamps are skipped for lanes known to be clamped already (results of FMAC
   ops, MAX/MINI and ABS of such values), clamped copies are reused until their register is written, and in a loop the
   clamps of registers the block never writes are made once, before the loop.
@@ -74,7 +77,7 @@ generated code about every 9 instructions, at nearly every block boundary, and a
   instruction would start past the budget), then `ApplyExit` and `NormalizeRings` for the only timing fields the next
   exit does not write again: pipe entries pending since the block's entry move from their ring slot to their place in
   ring order, the ones the block added get every field from the model (`EmitEdgeState`), the snapshot locals rotate,
-  and the next block's base is set. Registers, flags and snapshots stay in locals; the cycle, ring positions, VI
+  and the next block's base is set. Registers (not on JavaScriptCore), flags and snapshots stay in locals; the cycle, ring positions, VI
   backup window, TPC and control state are written by the exit that finally leaves. Every exit sets its id and
   branches to one exit sequence after the dispatch loop (the shared stub of §5.3).
 - **Learned jump targets and merging** (§6.4): the dispatcher records each JR/JALR's targets (16 at most, per block
@@ -643,7 +646,7 @@ Why not smaller units (measured): a module costs 0.15–0.4 ms and about 20 KB h
 function inside a module costs about 7.5 µs and 5 KB. Per-block modules would also force the VU registers
 through memory at every block transition. Why not bigger: programs are small (BT3's largest is 451
 instruction pairs, about 20 KB of wasm), and one function per program keeps all registers in locals for
-the whole run.
+the whole run (V8; on JavaScriptCore for one block, `BlockRegs()`).
 
 ### 5.3 Calling convention and exits
 

@@ -305,8 +305,30 @@ namespace VU1Jit
 			u32 vi_written = 0;
 			bool helpers = false; // the module calls op bodies, which may write any register
 			std::vector<u8> block_helpers; // ... per block of the module
+			struct Block // the same sets for one block of the module
+			{
+				u64 vf_used = 0;
+				u64 vf_written = 0;
+				u64 vf_fmac_read = 0;
+				u32 vi_used = 0;
+				u32 vi_written = 0;
+			};
+			std::vector<Block> blocks;
 		};
 		static constexpr u32 ACC_INDEX = 32;
+
+		// Whether the VF and VI locals live for one block of a module only: loaded at its start, stored where it is
+		// left. Kept across the module, a register is live in every block of it, used there or not, as they share the
+		// dispatch loop. JavaScriptCore then spills most registers. VU1JIT_BLOCKREGS sets it for a test (bit 0: VU1,
+		// bit 1: VU0).
+		static bool BlockRegs(int vu)
+		{
+			static const int mask = [] {
+				const char* const e = std::getenv("VU1JIT_BLOCKREGS");
+				return e ? std::atoi(e) : WasmJit::IsJavaScriptCore() ? 3 : 0;
+			}();
+			return (mask & (vu ? 1 : 2)) != 0;
+		}
 
 		class Emitter
 		{
@@ -321,6 +343,7 @@ namespace VU1Jit
 			{
 				if (use)
 					m_use = *use;
+				m_block_regs = BlockRegs(vu);
 				if (WasmJit::IsJavaScriptCore())
 					m_f.set_const_address(&WasmJit::ConstantAddress);
 				m_type_run = m_m.type({ValType::I32}, {ValType::I32});
@@ -375,7 +398,7 @@ namespace VU1Jit
 
 			const RegUse& Use() const { return m_use; }
 
-			// The registers and the flags in locals (LoadRegs, LoadFlags), and the snapshots of the FMAC entries
+			// The registers (unless m_block_regs: BeginBlock) and the flags in locals, and the snapshots of the FMAC entries
 			// pending at the entry, which NormalizeRings put in ring slots 0 to the signature's count - 1 (all four
 			// slots: the function may start at any of its blocks). On VU1, VU1.cycle at the entry and the budget.
 			void EmitPrologue()
@@ -387,7 +410,8 @@ namespace VU1Jit
 				m_f.i32_load(A(s_bases[m_vu][1]));
 				m_f.local_set(m_mb);
 				LoadKick();
-				LoadRegs();
+				if (!m_block_regs)
+					LoadRegs();
 				LoadFlags();
 				for (u32 i = 0; i < 4; i++)
 				{
@@ -456,15 +480,23 @@ namespace VU1Jit
 				m_exit_kick = -1;
 				ForgetClean();
 				m_cc_next = 0; // the clamped copies of earlier blocks are dead here
+				if (m_use.blocks.size() <= k)
+					m_use.blocks.resize(k + 1);
+				m_vf_now = 0;
+				m_vi_now = 0;
+				if (m_block_regs)
+					LoadRegs();
 			}
 			void EndModule()
 			{
 				m_f.end(); // the dispatch loop
 				m_f.end(); // the exits' block
-				// The code every exit shares (section 5.3): the registers and the flags, and the snapshots of the FMAC
+				// The code every exit shares (section 5.3): the registers (unless m_block_regs: each exit stored its
+				// block's) and the flags, and the snapshots of the FMAC
 				// entries (of every ring slot: those of dead slots are never read), to memory; ApplyExit writes the
 				// rest of the timing state.
-				StoreRegs();
+				if (!m_block_regs)
+					StoreRegs();
 				StoreFlags();
 				for (u32 s = 0; s < 4; s++)
 				{
@@ -491,7 +523,7 @@ namespace VU1Jit
 				{
 					for (u32 r = 0; r <= ACC_INDEX; r++)
 					{
-						if ((m_use.vf_fmac_read & ~m_use.vf_written) & (u64(1) << r))
+						if ((Regs().vf_fmac_read & ~Regs().vf_written) & (u64(1) << r))
 							MakeClampedCopy(r);
 					}
 				}
@@ -563,8 +595,8 @@ namespace VU1Jit
 				else
 					EmitExit(exit_id);
 			}
-			// Leaves by exit_id: the shared exit code (EndModule) stores the registers, the flags and the snapshots,
-			// and returns it.
+			// Leaves by exit_id: the shared exit code (EndModule) stores the registers (unless m_block_regs), the flags
+			// and the snapshots, and returns it.
 			void EmitExit(u32 exit_id);
 			void Finish()
 			{
@@ -685,10 +717,48 @@ namespace VU1Jit
 					m_vi[r] = m_f.local(ValType::I32) + 1;
 				return m_vi[r] - 1;
 			}
+			// The registers that LoadRegs and StoreRegs move: the block's with m_block_regs, as other blocks' locals are
+			// stale, or the module's.
+			RegUse::Block Regs() const
+			{
+				if (m_block_regs)
+					return m_use.blocks[m_k];
+				return RegUse::Block{m_use.vf_used, m_use.vf_written, m_use.vf_fmac_read, m_use.vi_used, m_use.vi_written};
+			}
+			void NoteVF(u32 r, bool written, bool fmac_read = false)
+			{
+				const u64 bit = u64(1) << r;
+				RegUse::Block& b = m_use.blocks[m_k];
+				m_use.vf_used |= bit;
+				b.vf_used |= bit;
+				if (written)
+				{
+					m_use.vf_written |= bit;
+					b.vf_written |= bit;
+					m_vf_now |= bit;
+				}
+				if (fmac_read)
+				{
+					m_use.vf_fmac_read |= bit;
+					b.vf_fmac_read |= bit;
+				}
+			}
+			void NoteVI(u32 r, bool written)
+			{
+				RegUse::Block& b = m_use.blocks[m_k];
+				m_use.vi_used |= 1u << r;
+				b.vi_used |= 1u << r;
+				if (written)
+				{
+					m_use.vi_written |= 1u << r;
+					b.vi_written |= 1u << r;
+					m_vi_now |= 1u << r;
+				}
+			}
 			u32 VFAddr(u32 r) { return r == ACC_INDEX ? A(R.ACC) : A(R.VF[r]); }
 			void VF(u32 r) // pushes VF[r] (or ACC)
 			{
-				m_use.vf_used |= u64(1) << r;
+				NoteVF(r, false);
 				m_f.local_get(VFLocal(r));
 			}
 			void VFLane(u32 r, u32 lane) // pushes VF[r].UL[lane]
@@ -712,8 +782,7 @@ namespace VU1Jit
 			{
 				if ((dest & 0xf) == 0)
 					return;
-				m_use.vf_used |= u64(1) << r;
-				m_use.vf_written |= u64(1) << r;
+				NoteVF(r, true);
 				m_clean[r] = static_cast<u8>((m_clean[r] & ~dest & 0xf) | (clean & dest & 0xf));
 				m_cc[r] = 0;
 				m_f.local_get(v);
@@ -727,7 +796,7 @@ namespace VU1Jit
 			}
 			void VI(u32 r) // pushes VI[r] zero-extended
 			{
-				m_use.vi_used |= 1u << r;
+				NoteVI(r, false);
 				m_f.local_get(VILocal(r));
 			}
 			void VIs(u32 r) // pushes VI[r] sign-extended
@@ -738,8 +807,7 @@ namespace VU1Jit
 			template <typename F>
 			void SetVI(u32 r, F&& value) // VI[r] = low 16 bits of value()
 			{
-				m_use.vi_used |= 1u << r;
-				m_use.vi_written |= 1u << r;
+				NoteVI(r, true);
 				value();
 				m_f.i32_const(0xffff);
 				m_f.i32_and();
@@ -772,7 +840,7 @@ namespace VU1Jit
 			// local dst = vuDouble(VF[r]) on the lanes in need (dest bits).
 			void ClampedVF(u32 r, u32 need, u32 dst)
 			{
-				m_use.vf_fmac_read |= u64(1) << r;
+				NoteVF(r, false, true);
 				if ((m_clean[r] & need & 0xf) == (need & 0xf))
 					VF(r);
 				else
@@ -792,7 +860,7 @@ namespace VU1Jit
 					m_f.local_set(dst);
 					return;
 				}
-				m_use.vf_fmac_read |= u64(1) << r;
+				NoteVF(r, false, true);
 				if (m_clean[r] & (8 >> lane))
 					VFSplat(r, lane);
 				else
@@ -811,9 +879,10 @@ namespace VU1Jit
 
 			void LoadRegs()
 			{
+				const RegUse::Block regs = Regs();
 				for (u32 r = 0; r <= ACC_INDEX; r++)
 				{
-					if (m_use.vf_used & (u64(1) << r))
+					if (regs.vf_used & (u64(1) << r))
 					{
 						LdV(VFAddr(r));
 						m_f.local_set(VFLocal(r));
@@ -821,23 +890,24 @@ namespace VU1Jit
 				}
 				for (u32 r = 0; r < 16; r++)
 				{
-					if (m_use.vi_used & (1u << r))
+					if (regs.vi_used & (1u << r))
 					{
 						Ld16u(A(R.VI[r]));
 						m_f.local_set(VILocal(r));
 					}
 				}
 			}
-			void StoreRegs()
+			void StoreRegs() { StoreRegs(Regs()); }
+			void StoreRegs(const RegUse::Block& regs)
 			{
 				for (u32 r = 0; r <= ACC_INDEX; r++)
 				{
-					if (m_use.vf_written & (u64(1) << r))
+					if (regs.vf_written & (u64(1) << r))
 						StV(VFAddr(r), [&] { m_f.local_get(VFLocal(r)); });
 				}
 				for (u32 r = 0; r < 16; r++)
 				{
-					if (m_use.vi_written & (1u << r))
+					if (regs.vi_written & (1u << r))
 						St16(A(R.VI[r]), [&] { m_f.local_get(VILocal(r)); });
 				}
 			}
@@ -1011,6 +1081,10 @@ namespace VU1Jit
 			std::vector<u32> m_cc_pool; // locals for clamped copies
 			u32 m_cc_next = 0;
 			RegUse m_use;
+			bool m_block_regs = false; // BlockRegs()
+			bool m_regs_stored = false; // EmitExit: the registers are in memory already
+			u64 m_vf_now = 0; // written by the block's code emitted so far
+			u32 m_vi_now = 0;
 			u32 m_vf[ACC_INDEX + 1] = {}; // local index + 1, 0 until used
 			u8 m_clean[ACC_INDEX + 1] = {}; // dest-style lane bits (x = 8)
 			u32 m_cc[ACC_INDEX + 1] = {}; // local index + 1 of a clamped copy, 0 if none
@@ -1127,8 +1201,11 @@ namespace VU1Jit
 			// positions, the pipes' enables, the VI backup window, TPC and the control state) are left to the exit
 			// that finally leaves; nothing reads them in memory before (op bodies that call _vuBackupVI get the window
 			// from HelperLower).
+			// With m_block_regs the registers go through memory instead: this block's stores, the next one's loads.
 			const BlockExit x = m_out->exits[exit_id];
 			const s64 pass = static_cast<s64>(x.pipes.cycle - TIMING_MODEL_BASE);
+			if (m_block_regs)
+				StoreRegs();
 
 			m_f.local_get(m_base);
 			m_f.i64_const(pass + m_last_starts[next]);
@@ -1136,7 +1213,9 @@ namespace VU1Jit
 			m_f.local_get(m_budget);
 			m_f.i64_ge_u();
 			m_f.if_unlikely();
+			m_regs_stored = true;
 			EmitExit(exit_id);
+			m_regs_stored = false;
 			m_f.end();
 
 			if (m_loop)
@@ -1305,6 +1384,17 @@ namespace VU1Jit
 			// what only some exits need here; ApplyExit writes the rest of the timing state.
 			if (m_exit_kick >= 0)
 				KickCatchUp(static_cast<u32>(m_exit_kick));
+			if (m_block_regs && !m_regs_stored)
+			{
+				// Those the code before this exit wrote; in a loop, an earlier pass may have written any of the block's.
+				RegUse::Block regs = Regs();
+				if (!m_loop)
+				{
+					regs.vf_written = m_vf_now;
+					regs.vi_written = m_vi_now;
+				}
+				StoreRegs(regs);
+			}
 			if (m_loop)
 			{
 				m_f.local_get(m_looped);
@@ -2783,7 +2873,7 @@ namespace VU1Jit
 					{
 						VF(old_vf);
 						m_f.local_set(m_hn);
-						m_use.vf_written |= u64(1) << old_vf; // the lower op's helper must find the old value in memory
+						NoteVF(old_vf, true); // the lower op's helper must find the old value in memory
 						m_f.local_get(m_hs);
 						m_f.local_set(VFLocal(old_vf));
 						new_clean = std::exchange(m_clean[old_vf], old_clean);
