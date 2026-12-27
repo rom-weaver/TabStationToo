@@ -8,6 +8,7 @@
 #include "Vif_Dynarec.h"
 #ifdef ARCH_WASM
 #include "wasm/VU1JitHooks.h"
+#include "wasm/PerfCounters.h"
 #endif
 
 #include <optional>
@@ -223,6 +224,7 @@ __ri void VU_Thread::WaitOnSize(s32 size)
 {
 #ifdef __EMSCRIPTEN__
 	std::optional<Threading::ScopedWaitTimer> timer;
+	std::optional<PerfCounters::ScopedTime> waited;
 #endif
 	for (;;)
 	{
@@ -239,7 +241,10 @@ __ri void VU_Thread::WaitOnSize(s32 size)
 		{          // Let MTVU run to free up buffer space
 #ifdef __EMSCRIPTEN__
 			if (!timer) // the EE is waiting for the VU thread (thread usage, Threading::ScopedWaitTimer)
+			{
 				timer.emplace();
+				waited.emplace(PerfCounters::ee_wait_vu_ns);
+			}
 #endif
 			KickStart();
 			// Locking might trigger a full flush of the ring buffer. Yield
@@ -458,6 +463,9 @@ bool VU_Thread::IsDone()
 void VU_Thread::WaitVU()
 {
 	MTVU_LOG("MTVU - WaitVU!");
+#ifdef __EMSCRIPTEN__
+	PerfCounters::ScopedTime waited(PerfCounters::ee_wait_vu_ns);
+#endif
 	semaEvent.WaitForEmpty();
 }
 

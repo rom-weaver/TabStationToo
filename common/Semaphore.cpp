@@ -198,12 +198,17 @@ EM_ASYNC_JS(void, pcsx2_futex_wait_suspending, (const void* addr, u32 value), {
 static constexpr s32 SEMA_WAITERS_FLAG = std::numeric_limits<s32>::min();
 static constexpr s32 SEMA_VALUE_MASK = std::numeric_limits<s32>::max();
 
+std::atomic<u64> Threading::g_wakes[2];
+std::atomic<u64> Threading::g_wake_ns[2];
+
 Threading::KernelSemaphore::KernelSemaphore() = default;
 
 Threading::KernelSemaphore::~KernelSemaphore() = default;
 
 void Threading::KernelSemaphore::Post()
 {
+	if (m_waiters.load(std::memory_order_relaxed) != 0)
+		m_posted.store(GetCPUTicks(), std::memory_order_relaxed);
 	s32 value = m_value.load();
 	s32 waiters, new_value;
 	do
@@ -229,8 +234,10 @@ void Threading::KernelSemaphore::WaitImpl()
 	for (int spins = 100; spins > 0 && !(m_value.load() & SEMA_VALUE_MASK) && m_waiters.load() == 0; spins--)
 		;
 
+	bool slept = false;
 	while (!TryWait())
 	{
+		slept = true;
 		m_waiters.fetch_add(1);
 		s32 expected = 0;
 		m_value.compare_exchange_strong(expected, SEMA_WAITERS_FLAG);
@@ -239,6 +246,11 @@ void Threading::KernelSemaphore::WaitImpl()
 		else
 			emscripten_futex_wait(&m_value, static_cast<u32>(SEMA_WAITERS_FLAG), INFINITY);
 		m_waiters.fetch_sub(1);
+	}
+	if (const u64 posted = slept ? m_posted.exchange(0, std::memory_order_relaxed) : 0)
+	{
+		g_wakes[suspend].fetch_add(1, std::memory_order_relaxed);
+		g_wake_ns[suspend].fetch_add(GetCPUTicks() - posted, std::memory_order_relaxed);
 	}
 }
 

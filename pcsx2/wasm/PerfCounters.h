@@ -8,6 +8,7 @@
 #pragma once
 
 #include "common/Pcsx2Types.h"
+#include "common/Timer.h"
 
 #include <atomic>
 
@@ -23,9 +24,38 @@ namespace PerfCounters
 	// The WebGPU device (GS thread): render pipelines it waited for.
 	inline std::atomic<u64> gpu_pipeline_ns{0};
 	inline std::atomic<u32> gpu_pipelines{0};
+	// What the threads waited for. The EE: the GS thread to finish its queue, a free place in the frame
+	// queue, the VU1 thread, and the frame limiter. The GS thread: the GPU to hand back pixels (and how
+	// often), and a VU1 program's drawing.
+	inline std::atomic<u64> ee_wait_gs_ns{0};
+	inline std::atomic<u64> ee_wait_queue_ns{0};
+	inline std::atomic<u64> ee_wait_vu_ns{0};
+	inline std::atomic<u64> ee_wait_limiter_ns{0};
+	inline std::atomic<u64> gs_wait_gpu_ns{0};
+	inline std::atomic<u32> gs_readbacks{0};
+	inline std::atomic<u64> gs_wait_vu_ns{0};
+	// The GS thread handing finished frames to the page.
+	inline std::atomic<u64> gs_post_frame_ns{0};
 
 	inline void Add(std::atomic<u64>& total, u64 ns)
 	{
 		total.fetch_add(ns, std::memory_order_relaxed);
 	}
+
+	/// Adds the time until the end of the scope to a total.
+	class ScopedTime
+	{
+	public:
+		explicit ScopedTime(std::atomic<u64>& total)
+			: m_total(total)
+		{
+		}
+		~ScopedTime() { Add(m_total, static_cast<u64>(m_timer.GetTimeNanoseconds())); }
+		ScopedTime(const ScopedTime&) = delete;
+		ScopedTime& operator=(const ScopedTime&) = delete;
+
+	private:
+		std::atomic<u64>& m_total;
+		Common::Timer m_timer;
+	};
 } // namespace PerfCounters

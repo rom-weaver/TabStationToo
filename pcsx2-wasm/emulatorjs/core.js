@@ -46,13 +46,15 @@
 	const PERF_MS = 5000;
 	const FPS_MS = 1000;
 	// pcsx2web_perf_ring() in Main.cpp: records of doubles, one per vsync. The busy and compile times are cumulative.
-	const PERF_RECORDS = 8192, PERF_FIELDS = 12;
-	const PERF = { WALL: 1, EE: 2, GS: 3, VU1: 4, COMPILE: 5, PIPELINES: 7, RATE: 8 };
+	const PERF_RECORDS = 8192, PERF_FIELDS = 24;
+	const PERF = { WALL: 1, EE: 2, GS: 3, VU1: 4, COMPILE: 5, PIPELINES: 7, RATE: 8,
+		EE_GS: 12, EE_QUEUE: 13, EE_VU1: 14, EE_LIMITER: 15, GS_GPU: 16, READBACKS: 17, GS_VU1: 18,
+		HAND_OVER: 19, WAKES: 20, WAKE_MS: 21, GS_WAKES: 22, GS_WAKE_MS: 23 };
 	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 	window.EJS_Runtime = (options) => new Promise((resolve, reject) => {
 		const canvas = options.canvas;
-		const frame = { ctx: null, image: null, seq: 0, count: 0 };
+		const frame = { ctx: null, image: null, seq: 0, count: 0, late: 0 };
 		const audio = { ctx: null, gain: null };
 		const disc = { worker: null, calls: new Map(), next: 1, path: '' };
 		const card = { request: 0, timer: 0, dirty: false, loading: false, delivered: null };
@@ -80,14 +82,17 @@
 		// WebGPU frames: ImageBitmaps the GS thread posts.
 		function onFramePort(port) {
 			port.onmessage = ({ data }) => {
-				if (data && data.type === 'mode')
+				if (data && data.type === 'mode') {
+					renderer = data.hw ? 'hardware' : 'software';
 					log(`graphics: hw=${!!data.hw} webgpu=${!!data.webgpu} ${data.reason || ''}`);
+				}
 				if (!data || data.type !== 'frame' || !data.bitmap)
 					return;
 				sizeCanvas(data.bitmap.width, data.bitmap.height);
 				draw2d().drawImage(data.bitmap, 0, 0);
 				data.bitmap.close();
 				frame.count++;
+				frame.late += performance.timeOrigin + performance.now() - data.postedAt;
 			};
 		}
 
@@ -148,7 +153,7 @@
 
 		// Prints a speed line every few seconds of play. rom-weaver's app log records it.
 		function reportPerf() {
-			let last = M._pcsx2web_perf_written() >>> 0;
+			let last = M._pcsx2web_perf_written() >>> 0, shown = frame.count, late = frame.late;
 			const timer = setInterval(() => {
 				if (closed)
 					return clearInterval(timer);
@@ -161,12 +166,19 @@
 					const fps = fpsBetween(from, to, frames);
 					console.log(`[tabstationtoo-perf] speed ${Math.round(fps / to[PERF.RATE] * 100)}% `
 						+ `(${fps.toFixed(1)} of ${to[PERF.RATE].toFixed(1)} fps), busy ms/frame EE ${perFrame(PERF.EE)} `
-						+ `GS ${perFrame(PERF.GS)} VU1 ${perFrame(PERF.VU1)}, compiled ${Math.round(change(PERF.COMPILE))} ms, `
+						+ `GS ${perFrame(PERF.GS)} VU1 ${perFrame(PERF.VU1)}, waits EE for GS ${perFrame(PERF.EE_GS)} `
+						+ `queue ${perFrame(PERF.EE_QUEUE)} VU1 ${perFrame(PERF.EE_VU1)} limiter ${perFrame(PERF.EE_LIMITER)}, `
+						+ `GS for GPU ${perFrame(PERF.GS_GPU)} (${perFrame(PERF.READBACKS)} read-backs) VU1 ${perFrame(PERF.GS_VU1)}, `
+						+ `wake-ups ${perFrame(PERF.WAKES)} (${perFrame(PERF.WAKE_MS)} ms) GS ${perFrame(PERF.GS_WAKES)} (${perFrame(PERF.GS_WAKE_MS)} ms), `
+						+ `hand-over ${perFrame(PERF.HAND_OVER)} ms, shown ${frame.count - shown} of ${frames} `
+						+ `${((frame.late - late) / Math.max(frame.count - shown, 1)).toFixed(1)} ms late, compiled ${Math.round(change(PERF.COMPILE))} ms, `
 						+ `${change(PERF.PIPELINES)} pipelines, renderer ${renderer}, picture ${canvas.width}x${canvas.height}, `
 						+ `webgpu ${navigator.gpu ? 'yes' : 'no'}, jspi ${globalThis.tstNoJSPI ? 'no' : 'yes'}, `
 						+ `cores ${navigator.hardwareConcurrency}`);
 				}
 				last = written;
+				shown = frame.count;
+				late = frame.late;
 			}, PERF_MS);
 		}
 

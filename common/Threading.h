@@ -59,6 +59,11 @@ namespace Threading
 	/// WebAssembly has no per-thread CPU clocks, so ThreadHandle::GetCPUTime() is the thread's wall time
 	/// minus the time it spent waiting for other threads (blocked, suspended or spinning), which the
 	/// waits record with a ScopedWaitTimer. Nested timers count once.
+	/// Threads woken from a sleep on a KernelSemaphore, and the time from the Post() to their running again:
+	/// [0] blocked threads, [1] suspended ones, whose event loop has to resume them.
+	extern std::atomic<u64> g_wakes[2];
+	extern std::atomic<u64> g_wake_ns[2];
+
 	extern void BeginWait();
 	extern void EndWait();
 
@@ -164,6 +169,7 @@ namespace Threading
 		// blocking (WaitSuspending()). m_value is the count, with bit 31 set while threads wait.
 		std::atomic<s32> m_value{0};
 		std::atomic<s32> m_waiters{0};
+		std::atomic<u64> m_posted{0}; // when Post() last woke a waiter (GetCPUTicks())
 		template <bool suspend>
 		void WaitImpl();
 #else

@@ -126,9 +126,13 @@ static std::atomic<float> s_vps{0.0f};
 // EE, GS and VU1 threads, cumulative JIT compile time (ms), cumulative time waiting for GPU pipelines
 // (ms) and their count, the emulated vsync rate (Hz) the record's speed is relative to, cumulative time
 // the EE JIT's code generation thread spent building modules (ms), and the cumulative counts of EE JIT
-// modules installed and of those built or compiled ahead from a code list.
+// modules installed and of those built or compiled ahead from a code list. Then cumulative waits (ms): the
+// EE's for the GS thread, for a place in the frame queue, for VU1 and for the frame limiter, the GS thread's
+// for the GPU to hand back pixels, the count of those, and the GS thread's for VU1. Then the GS thread's
+// time handing frames to the page, and how many threads were woken and how long that took: blocked ones,
+// then the suspended GS thread.
 static constexpr u32 PERF_RECORDS = 8192;
-static constexpr u32 PERF_FIELDS = 12;
+static constexpr u32 PERF_FIELDS = 24;
 alignas(8) static double s_perf_ring[PERF_RECORDS * PERF_FIELDS];
 static std::atomic<u32> s_perf_written{0};
 
@@ -2441,6 +2445,19 @@ static void RecordPerfVsync(u32 vsync)
 	r[9] = PerfCounters::ee_build_ns.load(std::memory_order_relaxed) / 1e6;
 	r[10] = static_cast<double>(PerfCounters::ee_modules.load(std::memory_order_relaxed));
 	r[11] = static_cast<double>(PerfCounters::ee_ahead_modules.load(std::memory_order_relaxed));
+	r[12] = PerfCounters::ee_wait_gs_ns.load(std::memory_order_relaxed) / 1e6;
+	r[13] = PerfCounters::ee_wait_queue_ns.load(std::memory_order_relaxed) / 1e6;
+	r[14] = PerfCounters::ee_wait_vu_ns.load(std::memory_order_relaxed) / 1e6;
+	r[15] = PerfCounters::ee_wait_limiter_ns.load(std::memory_order_relaxed) / 1e6;
+	r[16] = PerfCounters::gs_wait_gpu_ns.load(std::memory_order_relaxed) / 1e6;
+	r[17] = PerfCounters::gs_readbacks.load(std::memory_order_relaxed);
+	r[18] = PerfCounters::gs_wait_vu_ns.load(std::memory_order_relaxed) / 1e6;
+	r[19] = PerfCounters::gs_post_frame_ns.load(std::memory_order_relaxed) / 1e6;
+	for (u32 i = 0; i < 2; i++)
+	{
+		r[20 + i * 2] = static_cast<double>(Threading::g_wakes[i].load(std::memory_order_relaxed));
+		r[21 + i * 2] = Threading::g_wake_ns[i].load(std::memory_order_relaxed) / 1e6;
+	}
 	s_perf_written.store(n + 1, std::memory_order_release);
 }
 

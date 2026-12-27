@@ -13,6 +13,8 @@
 #include "common/StringUtil.h"
 #include "common/Threading.h"
 
+#include "wasm/PerfCounters.h"
+
 #include "Host.h"
 #include "ImGui/ImGuiManager.h"
 #include "PerformanceMetrics.h"
@@ -2228,7 +2230,10 @@ void GSDeviceWebGPU::EndPresent()
 	// vsync it shows (GSRenderer::VSync() counts it after presenting), like the 2D path's frames. A
 	// frame drawn on a device known to be lost is blank: the page keeps the one it has.
 	if (!s_cb.lost)
+	{
+		PerfCounters::ScopedTime spent(PerfCounters::gs_post_frame_ns);
 		WebGPUHost::PostFrame(static_cast<u32>(PerformanceMetrics::GetFrameNumber()) + 1);
+	}
 
 	KeepEventLoopTurning();
 

@@ -16,10 +16,12 @@
 
 #include <list>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #ifdef ARCH_WASM
 #include "wasm/CodeWrites.h"
+#include "wasm/PerfCounters.h"
 #endif
 
 #ifdef __EMSCRIPTEN__
@@ -289,6 +291,9 @@ void MTGS::PostVsyncStart(bool registers_written)
 	s_VsyncSignalListener.store(true, std::memory_order_release);
 	//Console.WriteLn( Color_Blue, "(EEcore Sleep) Vsync\t\tringpos=0x%06x, writepos=0x%06x", m_ReadPos.load(), m_WritePos.load() );
 
+#ifdef __EMSCRIPTEN__
+	PerfCounters::ScopedTime waited(PerfCounters::ee_wait_queue_ns);
+#endif
 	s_sem_Vsync.Wait();
 }
 
@@ -484,6 +489,7 @@ void MTGS::MainLoop()
 #ifdef __EMSCRIPTEN__
 						bool kicked = false;
 						Threading::ScopedWaitTimer timer;
+						PerfCounters::ScopedTime waited(PerfCounters::gs_wait_vu_ns);
 						// A VU1 program usually ends within microseconds, and waking a sleeping MTGS costs the
 						// VU thread a call to JS (Atomics.notify) per program, 13 % of its time in the crowd
 						// benchmark: spin first, so its Post() finds no sleeper (100 figures in Chrome: 102-104 %
@@ -690,6 +696,11 @@ void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
 	}
 	else
 	{
+#ifdef __EMSCRIPTEN__
+		std::optional<PerfCounters::ScopedTime> waited;
+		if (!isMTVU)
+			waited.emplace(PerfCounters::ee_wait_gs_ns);
+#endif
 		if (!s_sem_event.WaitForEmpty())
 			pxFailRel("MTGS Thread Died");
 	}

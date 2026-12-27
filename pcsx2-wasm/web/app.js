@@ -9933,12 +9933,12 @@
 	// doubles each: vsync, wall ms, cumulative busy ms of the EE, GS and VU1 threads, cumulative JIT
 	// compile ms, cumulative GPU pipeline ms and count, vsync rate in Hz, cumulative ms the EE JIT's
 	// code generation thread built modules, cumulative EE modules installed and those built or
-	// compiled ahead from the game's code list). While recording, poll()
+	// compiled ahead from the game's code list, then the waits s_perf_ring in Main.cpp lists). While recording, poll()
 	// drains it into rows, one per vsync: its speed (the PS2's frame time over the wall time it
 	// took), each thread's busy share and what was compiled during it. A drop shorter than the
 	// readout's averaging window shows here. Up to 10 minutes are kept.
 	const PERF_RECORDS = 8192;
-	const PERF_FIELDS = 12;
+	const PERF_FIELDS = 24;
 	const REC_MAX_ROWS = 30000;
 	// With the frame limiter on, single vsyncs jitter around their target (the limiter sleeps in whole
 	// milliseconds), so the chart and the summary lead with the speed over the last REC_WINDOW vsyncs.

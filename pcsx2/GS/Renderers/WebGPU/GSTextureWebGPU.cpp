@@ -10,6 +10,9 @@
 #include "common/BitUtils.h"
 #include "common/Console.h"
 #include "common/StringUtil.h"
+#include "common/Threading.h"
+
+#include "wasm/PerfCounters.h"
 
 static constexpr double READBACK_TIMEOUT_MS = 2000.0;
 
@@ -338,7 +341,14 @@ void GSDownloadTextureWebGPU::Flush()
 	const double t0 = WebGPUHost::Now();
 	const WGPUInstance instance = dev->GetWGPUInstance();
 	const WGPUFuture future = wgpuBufferMapAsync(m_buffer, WGPUMapMode_Read, 0, m_buffer_size, cb);
-	const WGPUWaitStatus ws = WebGPUHost::Wait(instance, future, READBACK_TIMEOUT_MS);
+	WGPUWaitStatus ws;
+	{
+		// The GPU works meanwhile, not this thread: keep it out of the thread's usage.
+		Threading::ScopedWaitTimer timer;
+		PerfCounters::ScopedTime waited(PerfCounters::gs_wait_gpu_ns);
+		PerfCounters::gs_readbacks.fetch_add(1, std::memory_order_relaxed);
+		ws = WebGPUHost::Wait(instance, future, READBACK_TIMEOUT_MS);
+	}
 	if (ws == WGPUWaitStatus_TimedOut)
 	{
 		// Cancel the map, so the buffer can be copied into again; the cancelled map's callback is

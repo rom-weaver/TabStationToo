@@ -47,6 +47,7 @@
 #include "wasm/EEJit.h"
 #include "wasm/VU0Jit.h"
 #include "wasm/VU1Jit.h"
+#include "wasm/PerfCounters.h"
 #endif
 
 #include "common/Console.h"
@@ -2353,6 +2354,7 @@ void VMManager::Internal::Throttle(bool vsync_start)
 	// Waiting for the frame's time is not work: keep it out of the CPU thread's usage (thread usage on
 	// wasm is wall time minus waits, see Threading::ScopedWaitTimer).
 	Threading::ScopedWaitTimer limiter_wait;
+	PerfCounters::ScopedTime waited(PerfCounters::ee_wait_limiter_ns);
 	const s64 sWaitTime = static_cast<s64>(GetCPUTicks()) - static_cast<s64>(uExpectedEnd);
 #else
 	const s64 sWaitTime = sDeltaTime;
