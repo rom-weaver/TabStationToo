@@ -1055,7 +1055,7 @@ namespace VU1Jit
 				}
 				// A module that often leaves for another one is compiled again with every block it reaches, its jumps'
 				// learned targets included; the exits after that go to the new module.
-				const Signature sig = x.sig;
+				const Signature sig = x.sig; // Merge and Find may drop the module x belongs to
 				const bool dynamic = x.dynamic_tpc;
 				bool merged = false;
 				if (++m->chain_exits >= (MergeExits() << (2 * m->generation)))
@@ -1076,7 +1076,7 @@ namespace VU1Jit
 				else
 				{
 					const u64 flushes = m_flushes, dropped = m_dropped;
-					next = Find(tpc, x.sig);
+					next = Find(tpc, sig);
 					// Find may flush the cache or drop this exit's module: remember the link only if it did neither.
 					if (m_flushes == flushes && m_dropped == dropped)
 					{
