@@ -8,8 +8,8 @@
 // wasm memory, indexed by host address: the stores of generated code, the interpreters' stores (vtlb.cpp,
 // IopMem.cpp) and the DMA channels' writes. A block keeps the non-zero generation its page had when its code was
 // last compared; on entry it compares its code again only when the page's generation differs, and then gives the
-// page a new generation. Every vsync also zeroes the generations of the pages that hold code, a safety net for a
-// writer that is not tracked.
+// page a new generation. Every vsync also compares the pages that hold code with copies of them and zeroes the
+// generations of those that changed since the last one, a safety net for a writer that is not tracked.
 
 #pragma once
 
@@ -42,7 +42,7 @@ namespace CodeWrites
 	u32 Current(u32 page);
 	// Records that a JIT compiled code from this host page (for NoteAll()).
 	void AddCodePage(u32 page);
-	// Zeroes the generations of all the pages that hold code (every vsync).
+	// Zeroes the generations of the pages that hold code and changed since the last call (every vsync).
 	void NoteAll();
 	// The address of the generation counter, for generated code.
 	u32* Counter();
