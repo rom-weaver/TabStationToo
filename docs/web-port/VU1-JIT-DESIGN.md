@@ -571,9 +571,12 @@ From the main entry, a worklist of nodes:
 4. Stop at the program end (the instruction at whose end the E countdown reaches 0; §7.6) and at nodes
    already seen.
 
-Caps: 8 signatures per PC, 1024 blocks and 4096 emitted instruction pairs per module. A successor beyond
-a cap becomes an exit to the interpreter. Loops converge after one or two signatures in practice (BT3:
-168 states over 124 targets; the largest program is 451 pairs). Within a program, VU code is fixed:
+Caps: 8 signatures per PC, 1024 blocks and 4096 emitted instruction pairs per module. On JavaScriptCore
+also 50,000 bytes of wasm per module (`ModuleByteCap()`): it never optimizes a function over 100,000
+bytes. A block left out by the byte cap gets a module of its own, and a module over three quarters of that
+cap is not merged with others. A successor beyond another cap becomes an exit to the interpreter. Loops
+converge after one or two signatures in practice (BT3: 168 states over 124 targets; the largest program is
+451 pairs). Within a program, VU code is fixed:
 `Clear` through the ring only takes effect at the next `Execute`, because the VU thread does not run ring
 commands while a program runs. The one exception is an SPR DMA into VU1 micro memory, which the EE thread
 writes directly while a program may be running (`SPR.cpp:27-58`); that race exists for the interpreter

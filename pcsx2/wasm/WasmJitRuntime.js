@@ -46,8 +46,8 @@ addToLibrary({
 	wasmjit_validate: (ptr, len) => (WebAssembly.validate(HEAPU8.slice(ptr, ptr + len)) ? 1 : 0),
 
 	// 1 on JavaScriptCore (Safari, and every browser on iOS), else 0. Only V8 has "    at " stack frames and only
-	// SpiderMonkey InternalError.
-	wasmjit_is_jsc: () => (/^ +at /m.test(new Error().stack) || typeof InternalError == 'function' ? 0 : 1),
+	// SpiderMonkey InternalError. Bun, which runs pcsx2-headless on JavaScriptCore, writes stacks as V8 does.
+	wasmjit_is_jsc: () => (typeof Bun == 'object' ? 1 : /^ +at /m.test(new Error().stack) || typeof InternalError == 'function' ? 0 : 1),
 
 	// Instantiates a module. The import object offers everything generated code may import:
 	//   env.mem     the shared memory (declared shared, min 0, max 65536 pages in the module)

@@ -197,8 +197,9 @@ namespace VU0Jit
 		if (m_programs.size() >= MAX_PROGRAMS || m_modules.size() >= MAX_MODULES)
 			Flush();
 		const auto t0 = std::chrono::steady_clock::now();
-		// Every block reachable from the entry goes into its module (no ModuleSource::known): VU0's programs are small,
-		// and a block another module holds would otherwise cost a return to the dispatcher.
+		// Every block reachable from the entry goes into its module (no ModuleSource::known), up to the caps
+		// (MODULE_BLOCKS0, ModuleByteCap()): VU0's programs are small, and a block another module holds would otherwise
+		// cost a return to the dispatcher.
 		CompiledModule cm;
 		const bool have_code = CompileModule(0, pc, sig, ModuleSource{}, &cm);
 		if (!have_code)
