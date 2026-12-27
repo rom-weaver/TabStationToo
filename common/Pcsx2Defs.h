@@ -133,6 +133,17 @@ static constexpr unsigned int __pagealignsize = 0x1000;
 #define __ri __fi
 #endif
 
+// JavaScriptCore (Safari, every browser on iOS) never optimizes a WebAssembly function whose body is over 100,000
+// bytes. These keep a large function that clang would inline into its only caller out of line there:
+// __wasm_noinline for a plain function, __ri_wasm_noinline for an __ri one. Elsewhere they change nothing.
+#ifdef __EMSCRIPTEN__
+#define __wasm_noinline __noinline
+#define __ri_wasm_noinline __noinline
+#else
+#define __wasm_noinline
+#define __ri_wasm_noinline __ri
+#endif
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // Safe deallocation macros -- checks pointer validity (non-null) when needed, and sets
 // pointer to null after deallocation.

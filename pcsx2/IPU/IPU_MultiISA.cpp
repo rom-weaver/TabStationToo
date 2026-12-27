@@ -610,7 +610,7 @@ __fi static void SATURATE(int& val)
 		val = (val >> 31) ^ 2047;
 }
 
-__ri static bool get_intra_block()
+__ri_wasm_noinline static bool get_intra_block()
 {
 	const u8 * scan = decoder.scantype ? mpeg2_scan.alt : mpeg2_scan.norm;
 	const u8 (&quant_matrix)[64] = decoder.iq;
@@ -765,7 +765,7 @@ __ri static bool get_intra_block()
   return true;
 }
 
-__ri static bool get_non_intra_block(int * last)
+__ri_wasm_noinline static bool get_non_intra_block(int * last)
 {
 	int i;
 	int j;
@@ -957,7 +957,7 @@ __fi static void finishmpeg2sliceIDEC()
 	coded_block_pattern = decoder.coded_block_pattern;
 }
 
-__ri static bool mpeg2sliceIDEC()
+__ri_wasm_noinline static bool mpeg2sliceIDEC()
 {
 	u16 code;
 	static bool ready_to_decode = true;

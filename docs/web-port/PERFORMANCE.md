@@ -141,6 +141,7 @@ noted. Changes inside PCSX2's own code are guarded for WebAssembly (`ARCH_WASM` 
 |---|---|---|---|
 | WebAssembly SIMD colour conversion for the IPU (yuv2rgb), byte-identical for every input | `pcsx2/IPU/yuv2rgb.cpp` | about 1 % of the EE thread in a video | `6f4323163` |
 | IOP import calls skip a debug name lookup unless IOP BIOS tracing is on (shared code, not guarded; the name only feeds that log) | `pcsx2/IopBios.cpp` | about 1 % of the EE thread | `6f4323163` |
+| `IPUWorker()`, the video decoder, and `GSRendererHW::Draw()`, every draw of the WebGPU renderer, kept under the 100,000 bytes that JavaScriptCore still optimizes: 131,181 → 56,026 and 128,956 → 77,238 bytes. Their largest parts stay out of line (`__wasm_noinline`, `Pcsx2Defs.h`), and wasm-opt no longer inlines a function of over 2,000 expressions into its only caller, which had undone that | `pcsx2/IPU/IPU_MultiISA.cpp`, `pcsx2/GS/Renderers/HW/GSRendererHW.cpp`, `cmake/BuildParameters.cmake` | Ape Escape 2's intro movie in Bun (JavaScriptCore): `IPUWorker()` 4.0 → 1.0 % of the EE thread. The movie's speed is the same, as VU1 limits it. V8 unchanged. `Draw()` is not measured: Bun has no GPU renderer | #4 |
 
 Together: Naruto's intro video, headless, 95.3 → 96.9 %.
 
