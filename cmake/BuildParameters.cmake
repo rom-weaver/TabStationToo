@@ -89,6 +89,9 @@ if(EMSCRIPTEN)
 	# The core has ~210 MB of static data (fixed ring buffers etc.) before any allocation.
 	# 2 GB is a conservative ceiling: wasm32 allows 4 GB, but many devices refuse that much.
 	add_link_options("-sINITIAL_MEMORY=512MB" "-sALLOW_MEMORY_GROWTH=1" "-sMAXIMUM_MEMORY=2GB")
+	# wasm-opt inlines a function into its only caller whatever its size, noinline or not. That put
+	# GSRendererHW::Draw() and IPUWorker() over the 100,000 bytes JavaScriptCore still optimizes (__wasm_noinline).
+	add_link_options("-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=2000")
 elseif("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "x86_64" OR "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "amd64" OR
    "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "AMD64" OR "${CMAKE_OSX_ARCHITECTURES}" STREQUAL "x86_64")
 	# Multi-ISA only exists on x86.
