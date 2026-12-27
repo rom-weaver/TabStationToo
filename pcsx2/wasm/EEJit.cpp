@@ -100,9 +100,28 @@ namespace CodeWrites
 
 	namespace
 	{
+		constexpr u32 PAGE_BYTES = 4096;
+		struct CodePage
+		{
+			u32 page;
+			std::unique_ptr<u8[]> copy; // its bytes at the last vsync
+		};
 		u32 s_counter = 0;
-		std::vector<u32> s_code_pages;
+		std::vector<CodePage> s_code_pages;
 		u8 s_is_code_page[1u << 20];
+
+		bool SamePage(const u8* a, const u8* b)
+		{
+			for (u32 i = 0; i < PAGE_BYTES; i += 256)
+			{
+				v128_t diff = wasm_i64x2_const_splat(0);
+				for (u32 j = i; j < i + 256; j += 16)
+					diff = wasm_v128_or(diff, wasm_v128_xor(wasm_v128_load(a + j), wasm_v128_load(b + j)));
+				if (wasm_v128_any_true(diff))
+					return false;
+			}
+			return true;
+		}
 	} // namespace
 
 	u32 Current(u32 page)
@@ -121,14 +140,22 @@ namespace CodeWrites
 		if (!s_is_code_page[page])
 		{
 			s_is_code_page[page] = 1;
-			s_code_pages.push_back(page);
+			s_code_pages.push_back({page, nullptr});
 		}
 	}
 
 	void NoteAll()
 	{
-		for (u32 page : s_code_pages)
-			g_gen[page] = 0;
+		for (CodePage& p : s_code_pages)
+		{
+			const u8* host = reinterpret_cast<const u8*>(static_cast<uptr>(p.page) << 12);
+			if (p.copy && SamePage(host, p.copy.get()))
+				continue;
+			if (!p.copy)
+				p.copy.reset(new u8[PAGE_BYTES]);
+			std::memcpy(p.copy.get(), host, PAGE_BYTES);
+			g_gen[p.page] = 0;
+		}
 	}
 
 	u32* Counter() { return &s_counter; }
@@ -243,7 +270,7 @@ namespace
 		s_compared_words += n;
 		if (EEJit::g_stats) [[unlikely]]
 			s_compare_pages[desc[0] >> 12]++;
-		// Every block that runs is compared once a vsync (CodeWrites::NoteAll()). memcmp() goes word by word.
+		// memcmp() goes word by word.
 		v128_t diff = wasm_i64x2_const_splat(0);
 		for (; n >= 4; n -= 4, host += 4, code += 4)
 			diff = wasm_v128_or(diff, wasm_v128_xor(wasm_v128_load(host), wasm_v128_load(code)));
