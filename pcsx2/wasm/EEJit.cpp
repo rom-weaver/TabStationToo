@@ -18,8 +18,7 @@
 //   interpreter's event test where it does (BEQ/BNE and the likely branches), also only when it has something to do.
 //   (Inline at each branch, the branch end made the code 45% larger and SpiderMonkey 20% slower.)
 // - Other instructions: ALU, shifts, HI/LO moves, multiplies, the aligned loads and stores of RAM/ROM/scratchpad and
-//   LDL/LDR/SDL/SDR there, and with VU0 idle the common COP2 ops (FMAC ops with their flags, moves, LQC2/SQC2,
-//   QMFC2/QMTC2, CFC2/CTC2) the FPU's moves, compares, BC1x branches and arithmetic (FPU.cpp's clamping and flags)
+//   LDL/LDR/SDL/SDR there, and with VU0 idle most COP2 ops (all but VCALLMS(R), ILWR/ISWR and BC2), the FPU's moves, compares, BC1x branches and arithmetic (FPU.cpp's clamping and flags)
 //   are emitted; everything else (COP0, other COP2 ops, MMI, divides, other unaligned and I/O accesses, traps,
 //   syscalls) calls the interpreter's function for that opcode with cpuRegs.pc and cpuRegs.code set as execI() sets
 //   them. After such a call, a changed PC (an exception) leaves the block.
@@ -210,6 +209,8 @@ namespace
 	u64 s_block_stat_count[kMaxBlockStats];
 	u32 s_block_stats = 0;
 	std::unordered_map<u32, u64> s_interp_pcs; // -eejit-stats: PCs run by the interpreter
+	u64 s_compares = 0, s_compared_words = 0; // CompareCode()
+	std::unordered_map<u32, u64> s_compare_pages; // -eejit-stats: compares by host page
 
 	u32 StatIndex(const char* name)
 	{
@@ -238,6 +239,10 @@ namespace
 		const u32* host = reinterpret_cast<const u32*>(static_cast<uptr>(desc[0]));
 		const u32* code = &desc[3];
 		u32 n = desc[1];
+		s_compares++;
+		s_compared_words += n;
+		if (EEJit::g_stats) [[unlikely]]
+			s_compare_pages[desc[0] >> 12]++;
 		// Every block that runs is compared once a vsync (CodeWrites::NoteAll()). memcmp() goes word by word.
 		v128_t diff = wasm_i64x2_const_splat(0);
 		for (; n >= 4; n -= 4, host += 4, code += 4)
@@ -2852,7 +2857,8 @@ namespace
 			m_fn.i32_store(Addr(&VU0.code));
 		}
 
-		enum class C2 { None, Fmac, QMFC2, QMTC2, CFC2, CTC2, NOP, MOVE, MR32, ABS, ITOF, FTOI, Cross, MinMax, CLIP, DIV, SQRT, RSQRT };
+		enum class C2 { None, Fmac, QMFC2, QMTC2, CFC2, CTC2, NOP, MOVE, MR32, ABS, ITOF, FTOI, Cross, MinMax, CLIP, DIV, SQRT, RSQRT,
+			LoadStore, Index, Random };
 		static constexpr u32 kMaskMemory = 0x80000000u; // g_dbgmask's bit for LQC2 and SQC2, above the C2 values'
 		enum FK { FADD, FSUB, FMUL, FMADD, FMSUB };
 		struct Cop2Op
@@ -2861,7 +2867,7 @@ namespace
 			FK k = FADD;
 			int bc = -1; // 0-3 lane of ft, 4 I, 5 Q, -1 vector
 			bool acc = false;
-			u32 sub = 0; // ITOF/FTOI: 0, 4, 12, 15; MinMax: 1 for MAX
+			u32 sub = 0; // ITOF/FTOI: 0, 4, 12, 15; MinMax: 1 for MAX; LoadStore, Index, Random: the opcode (`op` below)
 		};
 
 		// The COP2 instructions generated code runs (with VU0 idle).
@@ -2937,6 +2943,10 @@ namespace
 							case 0x1f: minmax(false, 4); break;
 							case 0x2b: minmax(true, -1); break;
 							case 0x2f: minmax(false, -1); break;
+							case 0x30: case 0x31: case 0x32: case 0x34: case 0x35: // IADD, ISUB, IADDI, IAND, IOR
+								o.type = C2::Index;
+								o.sub = op;
+								break;
 							default: break;
 						}
 						break;
@@ -2953,6 +2963,14 @@ namespace
 						case 0x1d: o.type = C2::ABS; break;
 						case 0x10: case 0x11: case 0x12: case 0x13: o.type = C2::ITOF; o.sub = offs[op & 3]; break;
 						case 0x14: case 0x15: case 0x16: case 0x17: o.type = C2::FTOI; o.sub = offs[op & 3]; break;
+						case 0x34: case 0x35: case 0x36: case 0x37: // LQI, SQI, LQD, SQD
+							// With VI16 as the address register the interpreter changes VI00.
+							if (((op & 1) ? Rt(code) : fs) != 16)
+								o.type = C2::LoadStore;
+							o.sub = op;
+							break;
+						case 0x3c: case 0x3d: o.type = C2::Index; o.sub = op; break; // MTIR, MFIR
+						case 0x40: case 0x41: case 0x42: case 0x43: o.type = C2::Random; o.sub = op; break; // RNEXT, RGET, RINIT, RXOR
 						default: break;
 					}
 					break;
@@ -3035,9 +3053,11 @@ namespace
 
 		// ---- runs of COP2 instructions ------------------------------------------------------------------------
 		// A run: consecutive COP2 instructions, LQC2 and SQC2, with the EE instructions of RunFiller() between them.
-		// VU0 can only start running in a call, so a run tests VPU_STAT once. While VU0 runs, the interpreter's
-		// functions run the whole run. Otherwise the VFs stay in locals, written through to memory, and only the last
-		// FMAC's flags are worked out, with the sticky bits of the ones before it (FlushRunFlags()).
+		// VU0 can only start running in a call, so a run tests VPU_STAT once. If VU0 runs, the first instruction that
+		// waits for its program to end (WaitsForVU0()) runs it to its end, and the rest find it idle. The moves and
+		// loads before that one only catch VU0 up, so the interpreter's functions run them while it runs
+		// (EmitCop2Moves()). The VFs stay in locals, written through to memory, and only the last FMAC's flags are
+		// worked out, with the sticky bits of the ones before it (FlushRunFlags()).
 		struct Cop2RunOp
 		{
 			u32 code;
@@ -3093,9 +3113,12 @@ namespace
 			          // the lanes outside its dest
 			bool sticky; // ... and the accumulators have those of the FMACs before it, as in the VU1 JIT
 			u32 vu_code; // VU0.code to write
+			u8 vi; // 1 + the VI whose 16 bits m_run_vi holds, 0 for none
+			u8 backup; // 1 + the VI of the run's last _vuBackupVI(), 0 before the first
 		};
 		Cop2RunState m_run;
 		u32 m_run_vf[33] = {};
+		u32 m_run_vi = 0, m_run_index = 0, m_run_host = 0; // i32
 		u32 m_run_raw = 0, m_run_q = 0, m_run_i = 0, m_run_amin = 0, m_run_amax = 0, m_run_aor = 0, m_run_aun = 0;
 		u32 RunLocal(u32& l)
 		{
@@ -3701,6 +3724,262 @@ namespace
 			SetVF(ft, r, dest, clean);
 		}
 
+		u32 RunLocalI32(u32& l)
+		{
+			if (!l)
+				l = m_fn.local(ValType::I32);
+			return l;
+		}
+
+		// ---- VU0's integer registers in a run: written through to memory, the last one used also in a local.
+		void PushVI(u32 r)
+		{
+			Function& f = m_fn;
+			const u32 l = RunLocalI32(m_run_vi);
+			if (m_run.vi == r + 1)
+			{
+				f.local_get(l);
+				return;
+			}
+			f.i32_const(0);
+			f.i32_load16_u(Addr(&VU0.VI[r].US[0]));
+			f.local_tee(l);
+			m_run.vi = static_cast<u8>(r + 1);
+		}
+		// _vuBackupVI(): keeps the value from before a chain of writes to one register, which a branch of the next micro
+		// program may read.
+		void BackupVI(u32 r)
+		{
+			if (m_run.backup == r + 1)
+				return; // the chain goes on, with VIBackupCycles still 2
+			Function& f = m_fn;
+			f.i32_const(0);
+			f.i32_load8_u(Addr(&VU0.VIBackupCycles));
+			f.i32_eqz();
+			Ld32(Addr(&VU0.VIRegNumber));
+			f.i32_const(static_cast<s32>(r));
+			f.i32_ne();
+			f.i32_or();
+			f.if_();
+			f.i32_const(0);
+			f.i32_const(static_cast<s32>(r));
+			f.i32_store(Addr(&VU0.VIRegNumber));
+			f.i32_const(0);
+			f.i32_const(0);
+			f.i32_load16_u(Addr(&VU0.VI[r].US[0]));
+			f.i32_store(Addr(&VU0.VIOldValue));
+			f.end();
+			f.i32_const(0);
+			f.i32_const(2);
+			f.i32_store8(Addr(&VU0.VIBackupCycles));
+			m_run.backup = static_cast<u8>(r + 1);
+		}
+		// Local `v` (16 bits, the rest clear) to VI r, not 0.
+		void SetVI(u32 r, u32 v)
+		{
+			Function& f = m_fn;
+			BackupVI(r);
+			f.i32_const(0);
+			f.local_get(v);
+			f.i32_store16(Addr(&VU0.VI[r].US[0]));
+			f.local_get(v);
+			f.local_set(RunLocalI32(m_run_vi));
+			m_run.vi = static_cast<u8>(r + 1);
+		}
+
+		// LQI, SQI, LQD, SQD: VU0's data memory, by an integer register that moves on or back. Games keep a stack of
+		// vector registers there.
+		void RunLoadStore(u32 pc, const Cop2RunOp& op)
+		{
+			Function& f = m_fn;
+			const u32 code = op.code, dest = (code >> 21) & 0xf;
+			const bool load = !(op.o.sub & 1), dec = op.o.sub >= 0x36;
+			const u32 vf = load ? Rt(code) : Rd(code), vi = (load ? Rd(code) : Rt(code)) & 0xf;
+			const u32 index = RunLocalI32(m_run_index), host = RunLocalI32(m_run_host);
+			const bool access = dest && (!load || vf);
+			PushVI(vi);
+			if (dec && vi)
+			{
+				f.i32_const(-1);
+				f.i32_add();
+				f.i32_const(0xffff);
+				f.i32_and();
+			}
+			f.local_set(index);
+			const auto update = [&] {
+				if (!vi)
+				{
+					BackupVI(0); // which does not change
+					return;
+				}
+				if (!dec)
+				{
+					f.local_get(index);
+					f.i32_const(1);
+					f.i32_add();
+					f.i32_const(0xffff);
+					f.i32_and();
+					f.local_set(index);
+				}
+				SetVI(vi, index);
+			};
+			if (!access)
+			{
+				update();
+				return;
+			}
+			const bool cached = m_run.cached[vf];
+			const u32 r = VLocal(3);
+			// VU1's registers, from 0x4000: the interpreter's function (GET_VU_MEM(), which may wait for VU1).
+			f.local_get(index);
+			f.i32_const(0x400);
+			f.i32_and();
+			f.if_();
+			StorePcCode(pc, code);
+			CallVoid(FnIndex(op.d.op->interpret));
+			f.i32_const(0);
+			f.i32_load16_u(Addr(&VU0.VI[vi].US[0]));
+			f.local_set(RunLocalI32(m_run_vi));
+			if (load)
+			{
+				LdV(Addr(&VU0.VF[vf]));
+				f.local_set(RunLocal(m_run_vf[vf]));
+			}
+			f.else_();
+			f.local_get(index);
+			f.i32_const(0xff);
+			f.i32_and();
+			f.i32_const(4);
+			f.i32_shl();
+			Ld32(Addr(&VU0.Mem));
+			f.i32_add();
+			f.local_set(host);
+			if (load)
+			{
+				f.local_get(host);
+				f.v128_load(0);
+				f.local_set(r);
+				SetVF(vf, r, dest, 0);
+			}
+			else
+			{
+				f.local_get(host);
+				PushVF(vf);
+				if (dest != 0xf)
+				{
+					f.local_get(host);
+					f.v128_load(0);
+					DestConst(dest);
+					SimdOp(WasmJit::Simd::V128Bitselect);
+				}
+				f.v128_store(0);
+				m_run.cached[vf] = cached; // loaded on this path only
+			}
+			update();
+			f.end();
+		}
+
+		// IADD, ISUB, IADDI, IAND, IOR, MTIR, MFIR.
+		void RunIndex(u32 code, const Cop2Op& o)
+		{
+			Function& f = m_fn;
+			const u32 ft = Rt(code), fs = Rd(code), it = ft & 0xf, is = fs & 0xf, id = Sa(code) & 0xf;
+			const u32 v = RunLocalI32(m_run_index);
+			if (o.sub == 0x3d) // MFIR
+			{
+				if (ft == 0)
+					return;
+				f.i32_const(0);
+				f.i32_load16_s(Addr(&VU0.VI[is].US[0]));
+				SimdOp(WasmJit::Simd::I32x4Splat);
+				f.local_set(VLocal(3));
+				SetVF(ft, VLocal(3), (code >> 21) & 0xf, 0);
+				return;
+			}
+			const u32 to = o.sub == 0x3c || o.sub == 0x32 ? it : id;
+			if (to == 0)
+				return;
+			if (o.sub == 0x3c) // MTIR
+			{
+				f.i32_const(0);
+				f.i32_load16_u(Addr(&VU0.VF[fs].UL[(code >> 21) & 3]));
+			}
+			else
+			{
+				PushVI(is);
+				if (o.sub == 0x32) // IADDI
+					f.i32_const(static_cast<s32>(code << 21) >> 27);
+				else
+				{
+					f.i32_const(0);
+					f.i32_load16_u(Addr(&VU0.VI[it].US[0]));
+				}
+				switch (o.sub)
+				{
+					case 0x31: f.i32_sub(); break;
+					case 0x34: f.i32_and(); break;
+					case 0x35: f.i32_or(); break;
+					default: f.i32_add(); break;
+				}
+				f.i32_const(0xffff);
+				f.i32_and();
+			}
+			f.local_set(v);
+			SetVI(to, v);
+		}
+
+		// RNEXT, RGET, RINIT, RXOR.
+		void RunRandom(u32 code, const Cop2Op& o)
+		{
+			Function& f = m_fn;
+			const u32 ft = Rt(code), fs = Rd(code), reg = Addr(&VU0.VI[REG_R].UL), v = RunLocalI32(m_run_index);
+			const auto finish = [&] { // the value on the stack to R: 23 bits of it, as a float of at least 1 and below 2
+				f.i32_const(0x7fffff);
+				f.i32_and();
+				f.i32_const(0x3f800000);
+				f.i32_or();
+				f.i32_store(reg);
+			};
+			if (o.sub >= 0x42)
+			{
+				f.i32_const(0);
+				Ld32(Addr(&VU0.VF[fs].UL[(code >> 21) & 3]));
+				if (o.sub == 0x43)
+				{
+					Ld32(reg);
+					f.i32_xor();
+				}
+				finish();
+				return;
+			}
+			if (ft == 0)
+				return;
+			if (o.sub == 0x40) // AdvanceLFSR(): bit 4 ^ bit 22 comes in at the bottom
+			{
+				Ld32(reg);
+				f.local_set(v);
+				f.i32_const(0);
+				f.local_get(v);
+				f.i32_const(1);
+				f.i32_shl();
+				f.local_get(v);
+				f.i32_const(4);
+				f.i32_shr_u();
+				f.local_get(v);
+				f.i32_const(22);
+				f.i32_shr_u();
+				f.i32_xor();
+				f.i32_const(1);
+				f.i32_and();
+				f.i32_xor();
+				finish();
+			}
+			Ld32(reg);
+			SimdOp(WasmJit::Simd::I32x4Splat);
+			f.local_set(VLocal(3));
+			SetVF(ft, VLocal(3), (code >> 21) & 0xf, 0);
+		}
+
 		// The address of LQC2 or SQC2 through the vmap: m_a the guest's, m_v the host's. Leaves on the stack whether it
 		// is not directly mapped.
 		void TranslateCop2Address(u32 code)
@@ -3799,21 +4078,12 @@ namespace
 				Invalidate(Rt(op.code));
 		}
 
-		void EmitCop2Run(u32 pc, const std::vector<Cop2RunOp>& run, bool in_delay_slot = false)
+		// Instructions `first` to `end` (exclusive) of the run, with VU0 idle.
+		void EmitCop2RunIdle(u32 pc, const std::vector<Cop2RunOp>& run, u32 first, u32 end)
 		{
-			Function& f = m_fn;
-			const RegState pre = Regs();
-			const u32 pending0 = m_pending;
-			const bool cyc_dirty0 = m_cyc_dirty;
-			f.block(); // done
-			f.block(); // VU0 is running
-			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
-			f.i32_const(1);
-			f.i32_and();
-			f.br_if(0);
 			m_run = {};
 			m_run.clean[0] = 0xf;
-			for (u32 i = 0; i < run.size(); i++)
+			for (u32 i = first; i < end; i++)
 			{
 				const Cop2RunOp& op = run[i];
 				if (!RunsInCop2Run(op.d, op.o))
@@ -3846,10 +4116,29 @@ namespace
 					case C2::MinMax: RunMinMax(op.code, op.o); break;
 					case C2::CLIP: RunClip(op.code); break;
 					case C2::DIV: case C2::SQRT: case C2::RSQRT: RunDiv(op.code, op.o); break;
+					case C2::LoadStore: RunLoadStore(pc + i * 4, op); break;
+					case C2::Index: RunIndex(op.code, op.o); break;
+					case C2::Random: RunRandom(op.code, op.o); break;
 					default: RunMove(op.code, op.o); break;
 				}
 			}
 			WriteRunFlags();
+		}
+
+		// The same for moves and loads, which leave VU0 running if it is: the interpreter's functions run them then.
+		void EmitCop2Moves(u32 pc, const std::vector<Cop2RunOp>& run, u32 first, u32 end, bool in_delay_slot)
+		{
+			Function& f = m_fn;
+			const RegState pre = Regs();
+			const u32 pending0 = m_pending;
+			const bool cyc_dirty0 = m_cyc_dirty;
+			f.block(); // done
+			f.block(); // VU0 is running
+			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
+			f.i32_const(1);
+			f.i32_and();
+			f.br_if(0);
+			EmitCop2RunIdle(pc, run, first, end);
 			f.br(1);
 			f.end(); // VU0 is running
 			const RegState fast = Regs();
@@ -3857,7 +4146,7 @@ namespace
 			SetRegs(pre);
 			m_pending = pending0;
 			m_cyc_dirty = cyc_dirty0;
-			for (u32 i = 0; i < run.size(); i++)
+			for (u32 i = first; i < end; i++)
 			{
 				const Cop2RunOp& op = run[i];
 				if (!RunsInCop2Run(op.d, op.o))
@@ -3873,6 +4162,58 @@ namespace
 			Reconcile(fast);
 			f.end(); // done
 			m_cyc_dirty = true;
+		}
+
+		// The interpreter's function calls _vu0FinishMicro() first (COP2_SPECIAL()): VU0 is idle after it.
+		static bool WaitsForVU0(const Cop2RunOp& op)
+		{
+			return op.d.kind == Kind::COP2 && RunsInCop2Run(op.d, op.o) && op.o.type != C2::QMFC2 && op.o.type != C2::QMTC2;
+		}
+
+		void EmitCop2Run(u32 pc, const std::vector<Cop2RunOp>& run, bool in_delay_slot = false)
+		{
+			Function& f = m_fn;
+			const u32 n = static_cast<u32>(run.size());
+			u32 wait = 0;
+			while (wait < n && !WaitsForVU0(run[wait]))
+				wait++;
+			for (u32 first = 0; first < wait;)
+			{
+				if (!RunsInCop2Run(run[first].d, run[first].o))
+				{
+					EmitInstruction(pc + first * 4, run[first].code, run[first].d, false);
+					first++;
+					continue;
+				}
+				u32 end = first + 1;
+				for (u32 i = first; i < wait; i++)
+				{
+					if (!RunsInCop2Run(run[i].d, run[i].o))
+						continue;
+					end = i + 1;
+					if (run[i].o.type == C2::QMFC2 && (run[i].code & 1))
+						break; // interlocked: VU0 is idle after it too, so the next ones test again
+				}
+				EmitCop2Moves(pc, run, first, end, in_delay_slot);
+				first = end;
+			}
+			if (wait == n)
+				return;
+			// With this instruction's cycles counted, as before the call of the interpreter's function.
+			const u32 cycles = run[wait].d.op->cycles;
+			m_pending += cycles;
+			f.block();
+			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
+			f.i32_const(1);
+			f.i32_and();
+			f.i32_eqz();
+			f.br_if(0);
+			FlushCyclesSlowPath();
+			CallVoid(FnIndex(&_vu0FinishMicro)); // reads and writes no EE register
+			f.end();
+			m_pending -= cycles;
+			m_cyc_dirty = true;
+			EmitCop2RunIdle(pc, run, wait, n);
 		}
 
 		// A COP2 instruction outside a run: CFC2 and CTC2, or in a delay slot.
@@ -5895,6 +6236,8 @@ void EEJit::TraceStep()
 	HashWords(h, &fpuRegs, sizeof(fpuRegs));
 	HashWords(h, &VU0.VF[0], sizeof(VU0.VF) + sizeof(VU0.VI) + sizeof(VU0.ACC)); // VF, VI, ACC (VU.h)
 	HashWords(h, &VU0.macflag, 12); // macflag, statusflag, clipflag
+	const u32 vi_old[3] = {VU0.VIBackupCycles, VU0.VIOldValue, VU0.VIRegNumber};
+	HashWords(h, vi_old, sizeof(vi_old));
 	HashWords(h, &psxRegs, offsetof(psxRegisters, interrupt)); // IOP: GPRs, HI/LO, COP0, GTE, pc, code, cycle
 	s_trace_hash = h;
 	const u64 step = ++s_trace_step;
@@ -6019,6 +6362,14 @@ void EEJit::PrintStats()
 	for (size_t i = 0; i < std::min<size_t>(ip.size(), 16); i++)
 		Console.WriteLn("  interpreted %08x %12llu %s", ip[i].second, static_cast<unsigned long long>(ip[i].first),
 			vtlbdata.vmap[ip[i].second >> VTLB_PAGE_BITS].isHandler(ip[i].second) ? "(handler)" : "");
+	Console.WriteLn("EE JIT: %llu code compares, %llu words", static_cast<unsigned long long>(s_compares),
+		static_cast<unsigned long long>(s_compared_words));
+	std::vector<std::pair<u64, u32>> cp;
+	for (const auto& [page, n] : s_compare_pages)
+		cp.emplace_back(n, (page << 12) - static_cast<u32>(reinterpret_cast<uptr>(eeMem->Main)));
+	std::sort(cp.rbegin(), cp.rend());
+	for (size_t i = 0; i < std::min<size_t>(cp.size(), 12); i++)
+		Console.WriteLn("  compared page %08x %12llu", cp[i].second, static_cast<unsigned long long>(cp[i].first));
 	// The blocks run most, by entries (a block compiled again counts separately), with their instructions as they
 	// are in memory now.
 	std::vector<std::pair<u64, u32>> b;
