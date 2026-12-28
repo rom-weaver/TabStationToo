@@ -34,6 +34,7 @@ namespace
 	std::atomic<bool> s_test_loss_requested{false};
 	std::atomic<bool> s_idle_waits_suspend{true};
 	std::atomic<bool> s_pipelines_wait{false};
+	std::atomic<bool> s_dual_source_allowed{true};
 
 	WebGPUHost::TFXKeyBlock s_tfx_key_log = {};
 	WebGPUHost::TFXKeyBlock s_tfx_prewarm_slot = {};
@@ -80,6 +81,16 @@ void WebGPUHost::SetIdleWaitsSuspend(bool enabled)
 bool WebGPUHost::IdleWaitsSuspend()
 {
 	return s_idle_waits_suspend.load(std::memory_order_acquire);
+}
+
+void WebGPUHost::SetDualSourceAllowed(bool allowed)
+{
+	s_dual_source_allowed.store(allowed, std::memory_order_release);
+}
+
+bool WebGPUHost::DualSourceAllowed()
+{
+	return s_dual_source_allowed.load(std::memory_order_acquire);
 }
 
 void WebGPUHost::SetPipelinesWait(bool always)

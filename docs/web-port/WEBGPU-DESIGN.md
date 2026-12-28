@@ -44,9 +44,8 @@ to take drawing off the CPU threads that the interpreters need.
   `depth_feedback=0` (depth feedback through the DS-as-RT colour clone), `test_and_sample_depth=1`,
   `prefer_new_textures=1`. `stencil_buffer`, `primitive_id` and the BC formats depend on optional
   WebGPU features.
-- **Required features:** none for step 1 (core feature level). The HW renderer needs
-  `dual-source-blending` until a fallback exists. Optional: `depth32float-stencil8`,
-  `texture-compression-bc`, `float32-filterable`, `float32-blendable`, `primitive-index`,
+- **Required features:** none (core feature level). Optional: `dual-source-blending` (§10.5 without
+  it), `depth32float-stencil8`, `texture-compression-bc`, `float32-filterable`, `float32-blendable`, `primitive-index`,
   `texture-formats-tier1`, `timestamp-query`.
 - **Bindings.** Utility passes use two bind groups: group 0 holds the per-draw constants (one uniform
   with a dynamic offset, replacing Vulkan's push constants), group 1 the source texture and its
@@ -299,10 +298,7 @@ The frontend's base settings (`pcsx2-wasm/Main.cpp`) set these. There are no cha
 | `aa1` | `HWAA1 && vs_expand && feedback_loops()` | Same rule as every backend |
 | `rov`, `copyless_ds_as_rt` | 0 | No fragment shader interlock |
 
-**New flag, step 3:** `dual_source_blend`, proposed in PLAN M4 task 11. Until a fallback exists, the HW
-renderer requires `dual-source-blending`, and `Create()` fails with a clear message for the WebGPU
-renderer when it is missing. Every WebKit browser lacks it (PLAN §2). The SW-renderer device of step 1
-does not need it.
+**Dual-source blending** needs no flag: without it the device splits the passes that read SRC1 (§10.5).
 
 **Optional WebGPU features requested** (all exist in the port's `WGPUFeatureName`, verified
 `webgpu.h:411-435`): `Depth32FloatStencil8`, `TextureCompressionBC`, `Float32Filterable`,
@@ -947,15 +943,32 @@ Adapters without it fall back to `Full`, which is correct but slow.
 - **Clipping.** WebGPU clips z to [0, 1] (spec). PCSX2's z is `Z * 2^-32` and never leaves that range;
   VK and Metal also clip, so `unclippedDepth` (`depth-clip-control`) is not needed.
 
-### 10.5 Blending without dual-source blending (later)
+### 10.5 Blending without dual-source blending
 
 Seventeen of the 81 `m_blendMap` entries use SRC1 factors (`GSDevice.cpp:2083-2165`, counted in PLAN
-§2), plus `AFAIL_RGB_ONLY_DSB` and PABE. The fallback is new upstream-facing logic: with
-`dual_source_blend = 0`, `EmulateBlending` routes those cases to SW blending (`blend_a/b/d` in the
-shader, reading the RT clone). That needs `require_one_barrier` or `require_full_barrier`, and so
-copies. It is the existing `UseDebugBlend` path (`GSRendererHW.cpp:7173-7193`) made automatic for those
-entries. It is correct but slow, and it is the only route to Safari and iOS. It is out of steps 1–3 and
-would be a separate task.
+§2), plus `AFAIL_RGB_ONLY_DSB`. Safari has the feature only in WebKit builds after 2026-11-04. Without it
+`GSDeviceWebGPU::SplitDualSource()` rewrites the pipeline key of each pass that reads SRC1:
+
+- **Source factor SRC1 (or one minus it):** the shader multiplies the colour (`PS_SRC1_SRC`). It clamps
+  both outputs first on unorm targets, as blending does. One pass, if the destination does not read SRC1.
+- **Destination factor SRC1:** the shader puts the factor in the alpha output (`PS_SRC1_DST`), and the
+  blend reads `src-alpha`. That pass writes only colour.
+- **Alpha:** if the draw writes alpha too, a second pass writes only alpha, without blending
+  (`PS_ALPHA_ONLY`). It tests depth without writing it. GREATER becomes GEQUAL when the colour pass wrote
+  depth, so the fragments that passed pass again. With `AFAIL_RGB_ONLY_DSB` it drops the fragments that
+  fail the alpha test.
+- **Order:** colour never reads the alpha being written, so whole-draw passes give the same result as
+  one. With barriers, both passes run after each copy.
+- **`date_one`:** both passes count in the stencil buffer. The alpha pass tests for the colour pass's
+  count, so each takes the same single fragment.
+
+Two cases are not exact. The factor is one value for three channels, but `ps_blend()` can correct an
+overflow per channel (`PS_BLEND_HW` 1 and 3): the largest is used. With GREATER and depth writes, a later
+fragment at the same depth passes the alpha pass although the colour pass refused it.
+
+`?dualsource=0` runs this path on a GPU that has the feature, for comparisons. In Ape Escape 2 it splits
+about 64 of 283 draws a frame, and the frames are identical. If the browser refuses the first eight TFX
+pipelines and has built none, the GS switches to the SW renderer (`NoteTFXFailure()`).
 
 ---
 
@@ -1499,8 +1512,7 @@ Chromium 155 on the RADV adapter (§12.5).
   lines and sprites with the base vertex in `firstInstance`, render-pass reuse. Depth and stencil convert
   targets, partial depth copies (`DEPTH_COPY` draws), CLUT, indexed and downsample conversions.
 - **Feature profile:** as §4 except `test_and_sample_depth = 0`, `depth_feedback = multidraw_fb_copy`,
-  `primitive_id = 0`, `aa1 = 0`. Dual-source blending is required for the HW renderer; without it (or
-  without a WebGPU device) the GS falls back to the SW renderer.
+  `primitive_id = 0`, `aa1 = 0`. Without a WebGPU device the GS falls back to the SW renderer.
 - **Results:** BIOS intro and OSDSYS menus (SCPH-39001) and BT3 (title, memory card prompts, menus,
   character select, a fight) render correctly with 0 uncaptured errors and 0 skipped draws; device loss
   recovers. BT3 fight: 49–50 VPS (full speed, PAL) against 22–30 VPS with the SW renderer (6 raster threads).
@@ -1526,7 +1538,7 @@ Chromium 155 on the RADV adapter (§12.5).
   - fewer pass restarts;
   - pipeline prewarm;
   - a profile of per-draw JS-boundary cost.
-- **Later decision:** whether to start the dual-source-blend fallback (§10.5).
+- **Later decision:** the dual-source-blend fallback (done, §10.5).
 
 **Exit criteria (PLAN M4 exit, restated):**
 

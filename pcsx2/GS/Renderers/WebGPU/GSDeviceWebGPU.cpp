@@ -407,8 +407,7 @@ bool GSDeviceWebGPU::CreateInstanceAndDevice()
 	WGPULimits adapter_limits = WGPU_LIMITS_INIT;
 	wgpuAdapterGetLimits(m_adapter, &adapter_limits);
 
-	// Optional features (§4): each is asked for only when the adapter has it. Only dual-source blending
-	// is a requirement, of the HW renderer alone (CheckFeatures()); the SW renderer presents without any.
+	// Optional features (§4): each is asked for only when the adapter has it. None is required.
 	static constexpr std::pair<WGPUFeatureName, const char*> wanted[] = {
 		{WGPUFeatureName_Depth32FloatStencil8, "depth32float-stencil8"},
 		{WGPUFeatureName_TextureCompressionBC, "texture-compression-bc"},
@@ -503,15 +502,9 @@ bool GSDeviceWebGPU::CheckFeatures()
 	m_features.primitive_id = false;
 	m_features.aa1 = false;
 	m_features.rov = false;
-	m_has_dual_source = wgpuDeviceHasFeature(m_device, WGPUFeatureName_DualSourceBlending);
-	if (GSConfig.Renderer == GSRendererType::WebGPU && !m_has_dual_source)
-	{
-		// The HW renderer needs SRC1 blend factors (§10.5): the GS draws with the SW renderer and
-		// presents through this device (OpenGSRenderer()).
-		Console.Warning("WebGPU: this adapter has no dual-source blending, which the hardware renderer needs; "
-						"the software renderer draws and WebGPU presents.");
-		WebGPUHost::SetHWUnsupported("the GPU's WebGPU adapter lacks dual-source-blending, which the GPU renderer needs");
-	}
+	m_has_dual_source = wgpuDeviceHasFeature(m_device, WGPUFeatureName_DualSourceBlending) && WebGPUHost::DualSourceAllowed();
+	if (!m_has_dual_source)
+		Console.WriteLn("WebGPU: no dual-source blending; draws that need it take two passes (SplitDualSource()).");
 
 	// Every format the utility passes render to must be renderable and sampleable; the core
 	// formats used here always are (spec), the optional ones are resolved in LookupNativeFormat().
@@ -2241,8 +2234,8 @@ void GSDeviceWebGPU::EndPresent()
 	if (m_hw_draws && (++m_presents % 600) == 0)
 	{
 		Console.WriteLnFmt("WebGPU HW: {} draws so far, {} TFX pipelines, {} vertex and {} fragment modules, {} skipped draws, "
-						   "{} bind groups.",
-			m_hw_draws, m_tfx_pipelines.size(), m_tfx_vs_modules.size(), m_tfx_fs_modules.size(), m_skipped_draws,
+						   "{} passes split for alpha, {} bind groups.",
+			m_hw_draws, m_tfx_pipelines.size(), m_tfx_vs_modules.size(), m_tfx_fs_modules.size(), m_skipped_draws, m_split_passes,
 			m_tfx_groups[1].size() + m_tfx_groups[2].size());
 		Console.WriteLnFmt("WebGPU HW: {} draws skipped for a pipeline not ready yet; {} pipelines finished after their "
 						   "draw gave up waiting (mean {:.0f} ms); prewarmed {} of {} started ({} failed, {} asked for "

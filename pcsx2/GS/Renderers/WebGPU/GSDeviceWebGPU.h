@@ -329,10 +329,17 @@ private:
 	void DropTFXGroupsUsing(std::initializer_list<WGPUTextureView> views);
 	void SetupDATE(GSTextureWebGPU* rt, GSTextureWebGPU* ds, SetDATM datm, const GSVector4i& bbox);
 	/// Binds pipeline, groups, buffers and uniforms for a TFX draw in the open pass.
-	bool ApplyTFXState(WGPURenderPipeline pipeline, const GSHWDrawConfig& config, WGPUBindGroup group1, WGPUBindGroup group2);
+	bool ApplyTFXState(WGPURenderPipeline pipeline, const GSHWDrawConfig& config, WGPUBindGroup group1, WGPUBindGroup group2,
+		u32 stencil_ref);
 	void DrawTFX(const GSHWDrawConfig& config, u32 offset, u32 count);
-	void SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipeline, GSTextureWebGPU* draw_rt, GSTextureWebGPU* draw_ds,
-		GSTextureWebGPU* rt_clone, GSTextureWebGPU* ds_clone, bool one_barrier, bool full_barrier, int stencil_clear);
+	void SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipeline, WGPURenderPipeline alpha_pipeline,
+		GSTextureWebGPU* draw_rt, GSTextureWebGPU* draw_ds, GSTextureWebGPU* rt_clone, GSTextureWebGPU* ds_clone,
+		bool one_barrier, bool full_barrier, int stencil_clear);
+	/// Without dual-source blending: makes a key that needs the second output do without it. Returns true
+	/// when alpha then needs a pass of its own (*alpha_key), drawn after the colour pass.
+	bool SplitDualSource(TFXPipelineKey& key, TFXPipelineKey* alpha_key) const;
+	/// Counts a TFX pipeline that failed; switches to the software renderer when none works.
+	void NoteTFXFailure();
 	void FeedbackCopy(const GSHWDrawConfig& config, GSTextureWebGPU* rt, GSTextureWebGPU* rt_clone, GSTextureWebGPU* ds,
 		GSTextureWebGPU* ds_clone, const GSVector4i& area);
 	TFXPipelineKey MakeTFXKey(const GSHWDrawConfig& config, const GSHWDrawConfig::PSSelector& ps,
@@ -490,6 +497,9 @@ private:
 	u32 m_vertex_start = 0;
 	u32 m_index_start = 0;
 	u32 m_skipped_draws = 0;
+	u32 m_split_passes = 0; ///< passes drawn as colour, then alpha (SplitDualSource())
+	u32 m_tfx_created = 0;
+	u32 m_tfx_failed = 0;
 	u64 m_hw_draws = 0;
 	u32 m_presents = 0;
 

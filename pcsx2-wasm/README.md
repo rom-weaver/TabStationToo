@@ -260,6 +260,7 @@ Switches for comparisons and tests (all optional):
 | `?vu1jit=0` | Runs the VU1 (vector unit 1) interpreter instead of the VU1 JIT, which compiles VU1 micro programs to WebAssembly at run time |
 | `?gsidle=block` | Keeps the GS thread's idle wait blocking with WebGPU, leaving only the device's bounded event-loop turn |
 | `?pipelines=wait` | The hardware renderer waits for every new TFX pipeline to the end, as before pipelines were created in the background, so no draw is skipped (for pixel-exact comparisons; see Pipeline lists) |
+| `?dualsource=0` | The hardware renderer blends as on a GPU without dual-source blending: draws that need it take a colour pass and an alpha pass |
 | `?unlimited=1` | Boots with the frame limiter off (as `pcsx2-headless -unlimited`), to measure speed above 100 % |
 | `?elf=<url>` | Fetches a PS2 program (same origin only) and boots it instead of a disc or the BIOS menu, with the `?bios=` BIOS and fast boot (see below) |
 | `?state=<url>` | Fetches a save state (same origin only; for example `dev-bios/<file>.p2s` with a state file in `serve.py --bios-dir`'s folder), which the next disc boot loads once the game started, and Reload state too. The state must come from the same game |
@@ -713,8 +714,8 @@ The audio block (`pcsx2web_audio()`, little-endian u32, read with `Atomics.load`
   Hero, GTA San Andreas and Final Fantasy XII's cutscenes run at or near 100 % in Chrome, and a WWE SmackDown
   vs. Raw 2011 match runs smoothly on a Ryzen 7 7840U at full power. A power manager capping the CPU (TLP on
   Linux, even on mains) costs a lot: under such a cap that match read 50-60 % (`docs/web-port/PERFORMANCE.md`).
-- The hardware renderer on WebGPU needs dual-source blending (not in Safari) and does not have
-  upscaling beyond 2×, PrimID DATE, AA1, CAS or FXAA yet (`docs/web-port/WEBGPU-DESIGN.md`, step 3).
+- The hardware renderer on WebGPU does not have upscaling beyond 2×, PrimID DATE, AA1, CAS or FXAA yet
+  (`docs/web-port/WEBGPU-DESIGN.md`, step 3).
 - Only the main BIOS file is loaded (no separate ROM1/ROM2/NVM/MEC files).
 - Needs a recent desktop browser with cross-origin isolation (Chrome, Edge or Firefox; Safari is
   untested). WebGPU presentation also needs JSPI (Chrome 137+, Firefox 157 has it); without it,
