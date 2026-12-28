@@ -31,7 +31,6 @@ namespace
 	constexpr u32 PS_CB_SIZE = sizeof(GSHWDrawConfig::PSConstantBuffer);
 	constexpr u32 VS_CB_SLOT = (VS_CB_SIZE + UNIFORM_SLOT - 1) / UNIFORM_SLOT * UNIFORM_SLOT;
 	constexpr u32 PS_CB_SLOT = (PS_CB_SIZE + UNIFORM_SLOT - 1) / UNIFORM_SLOT * UNIFORM_SLOT;
-	constexpr double TFX_PIPELINE_TIMEOUT_MS = 10000.0;
 	// A draw whose TFX pipeline is not ready waits this long for it, then is skipped while the pipeline
 	// is created in the background (WebGPUHost::PipelinesWait() restores waiting to the end) ...
 	constexpr double TFX_PIPELINE_WAIT_MS = 3.0;
@@ -830,6 +829,8 @@ bool GSDeviceWebGPU::GetTFXPipelines(const TFXPipelineKey* keys, u32 count, WGPU
 		{
 			it->second.logged = true;
 			LogTFXKey(keys[i]);
+			if (m_compile_helpers != 0)
+				WebGPUHost::CompileUrgently(TFXPipelineLabel(keys[i]).c_str());
 		}
 		wait_for[waits++] = &it->second;
 	}
@@ -838,7 +839,7 @@ bool GSDeviceWebGPU::GetTFXPipelines(const TFXPipelineKey* keys, u32 count, WGPU
 	// TFX_PIPELINE_WAIT_MS and no longer than what is left of this vsync's budget.
 	const bool always = WebGPUHost::PipelinesWait();
 	const double t0 = WebGPUHost::Now();
-	const double limit = always ? TFX_PIPELINE_TIMEOUT_MS : std::min(TFX_PIPELINE_WAIT_MS, m_tfx_wait_budget_ms);
+	const double limit = always ? PipelineTimeoutMs() : std::min(TFX_PIPELINE_WAIT_MS, m_tfx_wait_budget_ms);
 	for (;;)
 	{
 		WGPUFutureWaitInfo infos[3];
@@ -926,7 +927,7 @@ void GSDeviceWebGPU::PollTFXPipelines()
 		{
 			it = m_tfx_pending.erase(it);
 		}
-		else if (now - it->second.started > TFX_PIPELINE_TIMEOUT_MS)
+		else if (now - it->second.started > PipelineTimeoutMs())
 		{
 			Console.ErrorFmt("WebGPU: timed out creating {}", TFXPipelineLabel(it->first));
 			if (it->second.prewarm)

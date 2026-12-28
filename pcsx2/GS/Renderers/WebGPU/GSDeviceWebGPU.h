@@ -226,6 +226,7 @@ private:
 	bool WaitForPipelines(std::vector<PendingPipeline>& pending, double timeout_ms);
 	/// The pipeline for a key, created (and waited for) on first use. Null if creation failed.
 	WGPURenderPipeline GetUtilityPipeline(const UtilityPipelineKey& key);
+	std::string UtilityPipelineLabel(const UtilityPipelineKey& key) const;
 	UtilityPipelineKey MakeKey(UtilityModule module, const char* entry, WGPUTextureFormat format,
 		TexLayout layout = TexLayout::Float, u8 write_mask = 0xf, UtilityBlend blend = BLEND_NONE, u16 constants = 0,
 		WGPUTextureFormat ds_format = WGPUTextureFormat_Undefined, UtilityDepthMode ds_mode = DS_NONE);
@@ -444,6 +445,12 @@ private:
 	std::array<WGPUShaderModule, MODULE_COUNT> m_modules = {};
 	std::vector<std::string> m_entry_names;
 	std::unordered_map<UtilityPipelineKey, WGPURenderPipeline, UtilityPipelineKeyHash> m_pipelines;
+	/// With compile helpers: the utility pipelines started in Create() that nothing has asked for yet.
+	std::vector<PendingPipeline> m_utility_pending;
+	u32 m_compile_helpers = 0;
+	/// A pipeline not created after this long means that the device is lost. Where the browser compiles
+	/// slowly enough to need helpers, a new scene's pipelines can take a minute in all.
+	double PipelineTimeoutMs() const { return m_compile_helpers ? 120000.0 : 10000.0; }
 
 	// Wanted utility state, applied by ApplyUtilityState() right before a draw
 	WGPURenderPipeline m_want_pipeline = nullptr;
