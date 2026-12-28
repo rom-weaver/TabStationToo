@@ -38,6 +38,174 @@ addToLibrary({
     return 1;
   },
 
+  // The body of a compile helper (tst_compile_helpers()): builds the pipelines it is sent on a device of its
+  // own and answers each with its number. It runs in its own worker, so it can use nothing from here.
+  $tstCompileHelper: () => {
+    const objects = new Map();
+    const revive = (v) => {
+      if (!v || typeof v !== 'object') return v;
+      if ('tstRef' in v) return objects.get(v.tstRef);
+      if (Array.isArray(v)) return v.map(revive);
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, revive(x)]));
+    };
+    let device = null;
+    onmessage = async ({ data }) => {
+      try {
+        device ??= navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+          .then((adapter) => adapter.requestDevice({ requiredFeatures: data.features }));
+        const d = await device;
+        for (const { id, method, desc } of data.objects) objects.set(id, d[method](revive(desc)));
+        await d.createRenderPipelineAsync(revive(data.desc));
+      } catch (e) {
+        // The GS thread's own device reports what is wrong with the pipeline.
+      }
+      postMessage(0);
+    };
+  },
+
+  // Safari compiles a pipeline's shaders on the queue that also runs the device's drawing, a fraction of a
+  // second for each new one, so drawing stopped meanwhile. Each worker's WebGPU has a queue of its own there,
+  // and Metal reuses what it compiled anywhere in the GPU process. So up to `count` workers build each
+  // pipeline first, on their own devices; the GS thread's device then finds its shaders compiled.
+  // Negative: as many as the browser needs, which is none outside WebKit. Returns the number used.
+  $tstCompile: { waiting: [] },
+  tst_compile_helpers__deps: ['$WebGPU', '$tstCompile', '$tstCompileHelper'],
+  tst_compile_helpers: (devicePtr, count) => {
+    const agent = navigator.userAgent;
+    if (count < 0) count = agent.includes('AppleWebKit') && !agent.includes('Chrome/') ? 3 : 0;
+    if (!count || typeof Worker !== 'function') return 0;
+    const device = WebGPU.getJsObject(devicePtr);
+    const features = [...device.features];
+    const ids = new WeakMap(), made = new Map(); // the device's modules and layouts, and how each was made
+    const compiled = new Set();
+    const helpers = [];
+    const waiting = tstCompile.waiting = [];
+    const IDLE_MS = 30000, STUCK_MS = 60000;
+    let url = '', idle = 0, off = false;
+
+    const plain = (v, needs) => {
+      if (!v || typeof v !== 'object') return v;
+      if (ids.has(v)) {
+        needs.push(ids.get(v));
+        return { tstRef: ids.get(v) };
+      }
+      if (Array.isArray(v)) return v.map((x) => plain(x, needs));
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x, needs)]));
+    };
+    for (const method of ['createShaderModule', 'createBindGroupLayout', 'createPipelineLayout']) {
+      const make = device[method].bind(device);
+      device[method] = (desc) => {
+        const object = make(desc), needs = [], id = made.size + 1;
+        made.set(id, { id, method, desc: plain(desc, needs), needs });
+        ids.set(object, id);
+        return object;
+      };
+    }
+
+    const stop = () => {
+      clearTimeout(idle);
+      for (const helper of helpers.splice(0)) {
+        clearTimeout(helper.timer);
+        helper.worker.terminate();
+        if (helper.job) helper.job.create();
+      }
+    };
+    const giveUp = (why) => {
+      if (off) return;
+      off = true;
+      err(`WebGPU: compile helpers stopped (${why}); pipelines compile on the drawing device.`);
+      stop();
+      for (const job of waiting.splice(0)) job.create();
+    };
+    const send = (helper, job) => {
+      const objects = [];
+      const add = (id) => {
+        if (helper.sent.has(id)) return;
+        helper.sent.add(id);
+        const { method, desc, needs } = made.get(id);
+        needs.forEach(add);
+        objects.push({ id, method, desc });
+      };
+      job.needs.forEach(add);
+      helper.job = job;
+      helper.timer = setTimeout(() => giveUp('no answer'), STUCK_MS);
+      helper.worker.postMessage({ features, objects, desc: job.desc });
+    };
+    const start = () => {
+      url = url || URL.createObjectURL(new Blob([`(${tstCompileHelper})()`], { type: 'text/javascript' }));
+      const helper = { worker: new Worker(url), sent: new Set(), job: null, timer: 0 };
+      helper.worker.onerror = (e) => {
+        e.preventDefault(); // or it reaches the page, which takes it for a crash of the emulator
+        giveUp('a worker failed');
+      };
+      helper.worker.onmessage = () => {
+        const job = helper.job;
+        clearTimeout(helper.timer);
+        helper.job = null;
+        if (!job) return;
+        compiled.add(job.shaders);
+        job.create();
+        next();
+      };
+      helpers.push(helper);
+      return helper;
+    };
+    // The next pipeline whose shaders no helper is compiling now: they are compiled once.
+    const take = () => {
+      const at = waiting.findIndex((job) => !helpers.some((h) => h.job && h.job.shaders === job.shaders));
+      return at < 0 ? null : waiting.splice(at, 1)[0];
+    };
+    const next = () => {
+      clearTimeout(idle);
+      for (let i = waiting.length - 1; i >= 0; i--)
+        if (compiled.has(waiting[i].shaders)) waiting.splice(i, 1)[0].create();
+      while (waiting.length) {
+        const helper = helpers.find((h) => !h.job) || (helpers.length < count ? null : undefined);
+        if (helper === undefined) return;
+        const job = take();
+        if (!job) return;
+        try {
+          send(helper || start(), job);
+        } catch (e) {
+          job.create();
+          giveUp(e);
+          return;
+        }
+      }
+      if (!helpers.some((h) => h.job)) idle = setTimeout(stop, IDLE_MS);
+    };
+
+    const create = device.createRenderPipelineAsync.bind(device);
+    device.createRenderPipelineAsync = (desc) => {
+      const { layout, vertex, fragment } = desc;
+      const shaders = JSON.stringify([layout, vertex.module, vertex.entryPoint, vertex.constants,
+        fragment && [fragment.module, fragment.entryPoint, fragment.constants].map((x) => ids.get(x) || x)]
+        .map((x) => ids.get(x) || x));
+      if (off || compiled.has(shaders)) return create(desc);
+      return new Promise((resolve) => {
+        const needs = [];
+        const job = { label: desc.label, shaders, desc: plain(desc, needs), needs, create: () => resolve(create(desc)) };
+        // What a draw waits for goes before the pipelines made ready at the start.
+        const at = String(desc.label).startsWith('tfx ') ? waiting.findIndex((x) => !String(x.label).startsWith('tfx ')) : -1;
+        waiting.splice(at < 0 ? waiting.length : at, 0, job);
+        next();
+      });
+    };
+    device.lost.then(() => {
+      off = true;
+      stop();
+    });
+    return count;
+  },
+
+  // The GS thread waits for this pipeline now: the helpers take it next.
+  tst_compile_urgent__deps: ['$tstCompile', '$UTF8ToString'],
+  tst_compile_urgent: (label) => {
+    const waiting = tstCompile.waiting;
+    const at = waiting.findIndex((job) => job.label === UTF8ToString(label));
+    if (at > 0) waiting.unshift(waiting.splice(at, 1)[0]);
+  },
+
   tst_canvas_destroy__deps: ['$tstGs', '$specialHTMLTargets', '$UTF8ToString'],
   tst_canvas_destroy: (selector) => {
     delete specialHTMLTargets[UTF8ToString(selector)];

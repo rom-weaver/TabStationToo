@@ -25,6 +25,8 @@ int tst_staging_is_mapped(WGPUBuffer buffer);
 int tst_staging_write(WGPUBuffer buffer, const void* data, u32 size);
 void tst_staging_forget(WGPUBuffer buffer);
 double tst_now();
+int tst_compile_helpers(WGPUDevice device, int count);
+void tst_compile_urgent(const char* label);
 }
 
 namespace
@@ -35,6 +37,7 @@ namespace
 	std::atomic<bool> s_idle_waits_suspend{true};
 	std::atomic<bool> s_pipelines_wait{false};
 	std::atomic<bool> s_dual_source_allowed{true};
+	std::atomic<int> s_compile_helpers{-1};
 
 	WebGPUHost::TFXKeyBlock s_tfx_key_log = {};
 	WebGPUHost::TFXKeyBlock s_tfx_prewarm_slot = {};
@@ -81,6 +84,21 @@ void WebGPUHost::SetIdleWaitsSuspend(bool enabled)
 bool WebGPUHost::IdleWaitsSuspend()
 {
 	return s_idle_waits_suspend.load(std::memory_order_acquire);
+}
+
+void WebGPUHost::SetCompileHelpers(int count)
+{
+	s_compile_helpers.store(count, std::memory_order_release);
+}
+
+u32 WebGPUHost::StartCompileHelpers(WGPUDevice device)
+{
+	return static_cast<u32>(tst_compile_helpers(device, s_compile_helpers.load(std::memory_order_acquire)));
+}
+
+void WebGPUHost::CompileUrgently(const char* label)
+{
+	tst_compile_urgent(label);
 }
 
 void WebGPUHost::SetDualSourceAllowed(bool allowed)

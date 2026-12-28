@@ -261,6 +261,7 @@ Switches for comparisons and tests (all optional):
 | `?gsidle=block` | Keeps the GS thread's idle wait blocking with WebGPU, leaving only the device's bounded event-loop turn |
 | `?pipelines=wait` | The hardware renderer waits for every new TFX pipeline to the end, as before pipelines were created in the background, so no draw is skipped (for pixel-exact comparisons; see Pipeline lists) |
 | `?dualsource=0` | The hardware renderer blends as on a GPU without dual-source blending: draws that need it take a colour pass and an alpha pass |
+| `?compilehelpers=0` | How many workers (0 to 8) compile the hardware renderer's pipelines ahead of the drawing device; by default 3 in Safari and none elsewhere |
 | `?unlimited=1` | Boots with the frame limiter off (as `pcsx2-headless -unlimited`), to measure speed above 100 % |
 | `?elf=<url>` | Fetches a PS2 program (same origin only) and boots it instead of a disc or the BIOS menu, with the `?bios=` BIOS and fast boot (see below) |
 | `?state=<url>` | Fetches a save state (same origin only; for example `dev-bios/<file>.p2s` with a state file in `serve.py --bios-dir`'s folder), which the next disc boot loads once the game started, and Reload state too. The state must come from the same game |

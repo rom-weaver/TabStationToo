@@ -1068,6 +1068,8 @@
 			args.push('-gs-pipelines', 'wait');
 		if (params.get('dualsource') === '0')
 			args.push('-gs-dual-source', '0');
+		if (/^[0-8]$/.test(params.get('compilehelpers')))
+			args.push('-gs-compile-helpers', params.get('compilehelpers'));
 		if (params.get('unlimited') === '1')
 			args.push('-unlimited');
 		if (params.get('eejit') === '0')

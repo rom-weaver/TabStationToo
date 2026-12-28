@@ -661,6 +661,25 @@ using it invalidates the whole command encoder, which loses the frame. Vulkan on
    requests free themselves in their callbacks, quietly).
 5. A failed pipeline is cached as null, and its draws are skipped with one log line.
 
+**Compile helpers (WebKit).** Safari 27 compiles a pipeline on the queue that also runs the device's drawing
+commands, and one TFX pipeline costs Metal's compiler about 1.5 s of CPU time on an M1 Max. Created
+directly, each new pipeline would stop all drawing meanwhile. Each worker's `navigator.gpu` has its own queue
+there, and Metal reuses a shader it compiled for any device of the GPU process. So up to three workers
+create each pipeline first, on devices of their own (`tst_compile_helpers()` in `webgpu_host.js`); the GS
+thread's device creates it when a helper has answered.
+
+- The helpers' device methods get the same descriptors: `createShaderModule`, the two layout calls and
+  `createRenderPipelineAsync` of the drawing device are wrapped, and the wrapper sends what a pipeline needs.
+- A pipeline that differs only in state from one already compiled goes straight to the drawing device.
+- Draws come first: a pipeline a draw asks for (`WebGPUHost::CompileUrgently()`) goes before prewarmed ones,
+  and those before the utility pipelines. The device does not wait for the utility pipelines at its creation.
+- The device-loss limit of step 4 is 120 s with helpers.
+- A helper that fails or takes 60 s ends their use: the rest compile on the drawing device. Helpers with no
+  work for 30 s stop, and start again for the next new pipeline.
+- Compute pipelines (feedback draws) still compile on the drawing device. Ape Escape 2 uses none.
+- `?compilehelpers=0..8` (`-gs-compile-helpers`) sets their number in any browser. The default is 0 outside
+  WebKit.
+
 Measured in Chrome on an M1 Max: a pipeline took ~28 ms (up to 1.7 s for 24 in one vsync at a scene
 change) when waited for one at a time. The test switch `-gs-pipelines wait` (`?pipelines=wait`) waits
 to the end as before, for pixel-exact comparisons; with skipping, only the frames where a pipeline

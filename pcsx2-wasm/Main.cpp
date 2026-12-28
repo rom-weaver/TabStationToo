@@ -1637,6 +1637,11 @@ static void ParseArguments(int argc, char* argv[])
 			// Tests: "0" blends as on a GPU without dual-source blending (Safari before late 2026).
 			WebGPUHost::SetDualSourceAllowed(std::string_view(argv[++i]) != "0");
 		}
+		else if (arg == "-gs-compile-helpers" && has_value)
+		{
+			// Tests: how many workers compile pipelines ahead of the drawing device ("0": none).
+			WebGPUHost::SetCompileHelpers(std::atoi(argv[++i]));
+		}
 		else if (arg == "-set" && has_value)
 		{
 			const std::string_view setting = argv[++i];

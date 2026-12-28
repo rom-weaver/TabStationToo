@@ -48,6 +48,10 @@ namespace WebGPUHost
 	void SetDualSourceAllowed(bool allowed);
 	bool DualSourceAllowed();
 
+	/// How many workers compile pipelines ahead of the drawing device (webgpu_host.js,
+	/// tst_compile_helpers()); negative, the default: what the browser needs.
+	void SetCompileHelpers(int count);
+
 	bool PipelinesWait();
 
 	/// Per-game TFX pipeline lists (pcsx2-wasm/README.md, "Pipeline lists"): blocks of TFX pipeline keys
@@ -75,6 +79,11 @@ namespace WebGPUHost
 	TFXKeyBlock* TFXPrewarmSlot();
 
 	// ---- GS thread ----
+
+	/// Call before the device makes anything. Returns the number of helpers, 0 for none.
+	u32 StartCompileHelpers(WGPUDevice device);
+	/// The GS thread is about to wait for the pipeline with this label.
+	void CompileUrgently(const char* label);
 
 	/// The frontend allows WebGPU, the GS thread's worker has navigator.gpu and JSPI, and WebGPU was
 	/// not given up.

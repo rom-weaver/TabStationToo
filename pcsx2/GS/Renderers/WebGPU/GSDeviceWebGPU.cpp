@@ -63,7 +63,6 @@ namespace
 	constexpr u32 ADAPTER_ATTEMPTS = 6;
 	constexpr double ADAPTER_RETRY_MS[ADAPTER_ATTEMPTS - 1] = {150.0, 300.0, 500.0, 800.0, 1200.0};
 	constexpr double REQUEST_TIMEOUT_MS = 5000.0;
-	constexpr double PIPELINE_TIMEOUT_MS = 10000.0;
 	constexpr u32 MAX_LOGGED_ERRORS = 10;
 
 	// The largest side the device presents at. The page asks for its canvas's size in device pixels;
@@ -314,6 +313,8 @@ bool GSDeviceWebGPU::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 					   "{} utility pipelines {:.0f} ms); surface {}x{} format {}",
 		t_ready - t0, t_device - t0, t_setup - t_device, m_pipelines.size(), t_pipelines - t_setup, m_surface_width,
 		m_surface_height, static_cast<int>(m_surface_format));
+	if (m_compile_helpers != 0)
+		Console.WriteLnFmt("WebGPU: {} helpers compile pipelines, {} at the start.", m_compile_helpers, m_utility_pending.size());
 	if (s_cb.lost_at != 0.0)
 	{
 		Console.WriteLnFmt("WebGPU: recovered {:.0f} ms after the device was lost.", t_ready - s_cb.lost_at);
@@ -468,6 +469,7 @@ bool GSDeviceWebGPU::CreateInstanceAndDevice()
 
 	m_device = res.device;
 	m_queue = wgpuDeviceGetQueue(m_device);
+	m_compile_helpers = WebGPUHost::StartCompileHelpers(m_device);
 	m_has_depth32_stencil8 = wgpuDeviceHasFeature(m_device, WGPUFeatureName_Depth32FloatStencil8);
 	m_has_bc = wgpuDeviceHasFeature(m_device, WGPUFeatureName_TextureCompressionBC);
 	m_has_tier1 = wgpuDeviceHasFeature(m_device, WGPUFeatureName_TextureFormatsTier1);
@@ -654,6 +656,12 @@ bool GSDeviceWebGPU::LoadShaderModules()
 	return true;
 }
 
+std::string GSDeviceWebGPU::UtilityPipelineLabel(const UtilityPipelineKey& key) const
+{
+	return fmt::format("{} {} fmt={} mask={:x}", s_module_files[key.module], m_entry_names[key.entry],
+		static_cast<int>(key.color_format), key.write_mask);
+}
+
 GSDeviceWebGPU::PendingPipeline GSDeviceWebGPU::CreatePipelineAsync(const UtilityPipelineKey& key)
 {
 	const bool imgui = (key.module == MODULE_IMGUI);
@@ -731,8 +739,7 @@ GSDeviceWebGPU::PendingPipeline GSDeviceWebGPU::CreatePipelineAsync(const Utilit
 	fs.constants = &constant;
 
 	WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-	const std::string label = fmt::format("{} {} fmt={} mask={:x}", s_module_files[key.module], m_entry_names[key.entry],
-		static_cast<int>(key.color_format), key.write_mask);
+	const std::string label = UtilityPipelineLabel(key);
 	d.label = {label.data(), label.size()};
 	d.layout = m_utility_layout[key.layout];
 	d.vertex.module = m_modules[key.module];
@@ -796,9 +803,22 @@ WGPURenderPipeline GSDeviceWebGPU::GetUtilityPipeline(const UtilityPipelineKey& 
 	if (it != m_pipelines.end())
 		return it->second;
 
-	// Not compiled in Create() (another target format): create it now and wait (§8.4).
-	std::vector<PendingPipeline> pending{CreatePipelineAsync(key)};
-	if (!WaitForPipelines(pending, PIPELINE_TIMEOUT_MS))
+	// Not compiled in Create() (another target format), or still compiling: wait for it now (§8.4).
+	std::vector<PendingPipeline> pending;
+	const auto started = std::find_if(m_utility_pending.begin(), m_utility_pending.end(),
+		[&key](const PendingPipeline& p) { return p.key == key; });
+	if (started != m_utility_pending.end())
+	{
+		pending.push_back(*started);
+		m_utility_pending.erase(started);
+	}
+	else
+	{
+		pending.push_back(CreatePipelineAsync(key));
+	}
+	if (m_compile_helpers != 0)
+		WebGPUHost::CompileUrgently(UtilityPipelineLabel(key).c_str());
+	if (!WaitForPipelines(pending, PipelineTimeoutMs()))
 	{
 		const auto created = m_pipelines.find(key);
 		if (created == m_pipelines.end())
@@ -847,7 +867,13 @@ bool GSDeviceWebGPU::CompileUtilityPipelines()
 	for (const UtilityPipelineKey& key : keys)
 		pending.push_back(CreatePipelineAsync(key));
 
-	return WaitForPipelines(pending, PIPELINE_TIMEOUT_MS);
+	// Where they compile slowly enough to need helpers, the game does not wait for all of them.
+	if (m_compile_helpers != 0)
+	{
+		m_utility_pending = std::move(pending);
+		return true;
+	}
+	return WaitForPipelines(pending, PipelineTimeoutMs());
 }
 
 void GSDeviceWebGPU::ClampSurfaceSize(u32* width, u32* height) const
@@ -987,6 +1013,15 @@ void GSDeviceWebGPU::DestroyResources()
 			wgpuRenderPipelineRelease(it.second);
 	}
 	m_pipelines.clear();
+	for (PendingPipeline& p : m_utility_pending)
+	{
+		// A request still running frees itself in its callback.
+		p.request->quiet = true;
+		WGPURenderPipeline pipeline = nullptr;
+		if (p.request->Take(&pipeline) && pipeline)
+			wgpuRenderPipelineRelease(pipeline);
+	}
+	m_utility_pending.clear();
 
 	for (WGPUShaderModule& m : m_modules)
 	{
