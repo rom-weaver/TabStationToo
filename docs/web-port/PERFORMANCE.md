@@ -62,6 +62,7 @@ noted. Changes inside PCSX2's own code are guarded for WebAssembly (`ARCH_WASM` 
 |---|---|---|---|
 | WebGPU in Firefox and Zen. Firefox drops a WebGPU canvas's configuration when a frame is handed to the page, so only the first frame showed and the page used the software renderer in Firefox. The canvas is now reconfigured after each frame where needed. | `pcsx2/GS/Renderers/WebGPU/webgpu_host.js`, `pcsx2-wasm/web/app.js` | Zen moved from the software renderer to WebGPU | `220b6c393` |
 | Present at most 512 lines in Firefox and on the 2D path, scaled up by CSS. Firefox copies every WebGPU frame back from the GPU: 9.6 ms a frame at a Retina canvas size, 2.9 ms at 640x512. | `pcsx2-wasm/web/app.js` | Zen, 25 figures: 164 → 367 % | `e034ac41a` |
+| EmulatorJS core: frames have the picture's shape. A phone held upright drew and handed over the black bars above and below the picture too, more than half of each frame. | `followCanvasSize()` in `pcsx2-wasm/emulatorjs/core.js` | 1248x1953 → 1248x936 pixels per frame | #10 |
 
 ### Threads and data movement
 

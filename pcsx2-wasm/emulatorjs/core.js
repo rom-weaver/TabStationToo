@@ -187,11 +187,14 @@
 			}, PERF_MS);
 		}
 
-		// With WebGPU the picture is drawn at the canvas's size on the screen.
+		// With WebGPU the picture is drawn at its size on the screen. Its shape is 4:3 to 16:9; the bars around
+		// it in a taller or wider canvas come from object-fit, so they are not drawn or handed over.
 		function followCanvasSize() {
 			const send = () => {
 				const scale = window.devicePixelRatio || 1;
-				const { width, height } = canvas.getBoundingClientRect();
+				const box = canvas.getBoundingClientRect();
+				const width = Math.min(box.width, box.height * 16 / 9);
+				const height = Math.min(box.height, box.width * 3 / 4);
 				if (width && height)
 					M._pcsx2web_surface_size(Math.round(width * scale), Math.round(height * scale), scale);
 			};
