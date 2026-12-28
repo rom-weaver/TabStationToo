@@ -1632,6 +1632,11 @@ static void ParseArguments(int argc, char* argv[])
 			// the draws that need one still being created (frames identical to a run with no skips).
 			WebGPUHost::SetPipelinesWait(std::string_view(argv[++i]) == "wait");
 		}
+		else if (arg == "-gs-dual-source" && has_value)
+		{
+			// Tests: "0" blends as on a GPU without dual-source blending (Safari before late 2026).
+			WebGPUHost::SetDualSourceAllowed(std::string_view(argv[++i]) != "0");
+		}
 		else if (arg == "-set" && has_value)
 		{
 			const std::string_view setting = argv[++i];

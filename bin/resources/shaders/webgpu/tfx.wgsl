@@ -1432,7 +1432,7 @@ fn ps_main(input: FSInput)
 
 	let atst_pass = atst(C);
 
-#if PS_ATST != PS_ATST_NONE && PS_AFAIL == AFAIL_KEEP
+#if PS_ATST != PS_ATST_NONE && (PS_AFAIL == AFAIL_KEEP || (PS_ALPHA_ONLY && PS_AFAIL == AFAIL_RGB_ONLY_DSB))
 	if (!atst_pass)
 	{
 		PS_DISCARD;
@@ -1534,7 +1534,7 @@ fn ps_main(input: FSInput)
 		#else
 			o_col0 = vec4f(C.rgb / 255.0f, out_a);
 		#endif
-		#if !PS_NO_COLOR1
+		#if !PS_NO_COLOR1 || PS_SRC1_SRC || PS_SRC1_DST
 			o_col1 = alpha_blend;
 		#endif
 
@@ -1557,6 +1557,28 @@ fn ps_main(input: FSInput)
 				input_z = sample_from_depth();
 			#endif
 			}
+		#endif
+
+		// Without dual-source blending (GSDeviceWebGPU::SplitDualSource()): the source's factor is applied
+		// here, and alpha carries the destination's. Blending clamps both outputs first, so this does too.
+		#if PS_SRC1_SRC || PS_SRC1_DST
+			var src0 = o_col0.rgb;
+			var src1 = o_col1.rgb;
+			#if !PS_SRC1_UNCLAMPED
+				src0 = clamp(src0, vec3f(0.0f), vec3f(1.0f));
+				src1 = clamp(src1, vec3f(0.0f), vec3f(1.0f));
+			#endif
+			#if PS_SRC1_SRC == 1
+				src0 *= src1;
+			#elif PS_SRC1_SRC == 2
+				src0 *= vec3f(1.0f) - src1;
+			#endif
+			#if PS_SRC1_DST
+				// One factor for all three channels: they differ only where ps_blend() corrects an overflow.
+				o_col0 = vec4f(src0, max(max(src1.r, src1.g), src1.b));
+			#else
+				o_col0 = vec4f(src0, o_col0.a);
+			#endif
 		#endif
 	#endif
 

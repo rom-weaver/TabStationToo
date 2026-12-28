@@ -9,6 +9,7 @@
 #include "GS/Renderers/WebGPU/WGSLPreprocessor.h"
 #include "GS/GSPerfMon.h"
 #include "Host.h"
+#include "MTGS.h"
 #include "wasm/PerfCounters.h"
 
 #include "common/Console.h"
@@ -409,6 +410,10 @@ static WGSLPreprocessor::Macros TFXFragmentMacros(const GSHWDrawConfig::PSSelect
 	add("PS_TEX_IS_FB", sel.tex_is_fb);
 	add("PS_NO_COLOR", sel.no_color);
 	add("PS_NO_COLOR1", sel.no_color1);
+	add("PS_SRC1_SRC", sel.src1_src);
+	add("PS_SRC1_DST", sel.src1_dst);
+	add("PS_SRC1_UNCLAMPED", sel.src1_unclamped);
+	add("PS_ALPHA_ONLY", sel.alpha_only);
 	add("PS_ZTST", sel.ztst);
 	add("PS_AA1", static_cast<u32>(sel.aa1));
 	add("PS_ABE", sel.abe);
@@ -496,6 +501,81 @@ GSDeviceWebGPU::TFXPipelineKey GSDeviceWebGPU::MakeTFXKey(const GSHWDrawConfig& 
 	return key;
 }
 
+/// A bit DepthStencilSelector leaves free: the pass counts the fragments it draws in the stencil buffer.
+static constexpr u8 DSS_COUNT_PASSES = 1 << 7;
+
+bool GSDeviceWebGPU::SplitDualSource(TFXPipelineKey& key, TFXPipelineKey* alpha_key) const
+{
+	if (m_has_dual_source || key.ps.no_color1)
+		return false;
+
+	GSHWDrawConfig::BlendState bs;
+	bs.key = key.blend;
+	GSHWDrawConfig::ColorMaskSelector cms;
+	cms.key = key.cms;
+
+	const bool alpha_reads_src1 = IsDualSourceBlendFactor(bs.src_factor_alpha) || IsDualSourceBlendFactor(bs.dst_factor_alpha);
+	const bool dst_reads_src1 = IsDualSourceBlendFactor(bs.dst_factor);
+	const bool writes_alpha = cms.wa && !(bs.src_factor_alpha == CONST_ZERO && bs.dst_factor_alpha == CONST_ONE);
+	const bool alpha_pass = writes_alpha && (dst_reads_src1 || alpha_reads_src1);
+
+	if (alpha_pass)
+	{
+		if (GSHWDrawConfig::DepthStencilSelector(key.dss).date_one)
+			key.dss |= DSS_COUNT_PASSES;
+		*alpha_key = key;
+		alpha_key->ps.no_color1 = 1;
+		alpha_key->ps.alpha_only = 1;
+		alpha_key->blend = 0;
+		GSHWDrawConfig::ColorMaskSelector alpha_cms(0);
+		alpha_cms.wa = 1;
+		alpha_key->cms = alpha_cms.key;
+		// The colour pass has written the depth: the fragments that passed are now at the depth stored.
+		GSHWDrawConfig::DepthStencilSelector dss(key.dss);
+		if (dss.zwe && dss.ztst == ZTST_GREATER)
+			dss.ztst = ZTST_GEQUAL;
+		dss.zwe = 0;
+		alpha_key->dss = dss.key;
+		// What only colour depends on; a shuffle moves colour to alpha.
+		if (!key.ps.shuffle)
+		{
+			alpha_key->ps.fog = 0;
+			alpha_key->ps.dither = 0;
+			alpha_key->ps.dither_adjust = 0;
+			alpha_key->ps.blend_a = 0;
+			alpha_key->ps.blend_b = 0;
+			alpha_key->ps.blend_c = 0;
+			alpha_key->ps.blend_d = 0;
+			alpha_key->ps.blend_hw = 0;
+			alpha_key->ps.blend_mix = 0;
+			alpha_key->ps.round_inv = 0;
+			alpha_key->ps.pabe = 0;
+		}
+	}
+
+	if (IsDualSourceBlendFactor(bs.src_factor))
+	{
+		key.ps.src1_src = (bs.src_factor == SRC1_COLOR || bs.src_factor == SRC1_ALPHA) ? 1 : 2;
+		bs.src_factor = CONST_ONE;
+	}
+	if (dst_reads_src1)
+	{
+		key.ps.src1_dst = 1;
+		bs.dst_factor = (bs.dst_factor == SRC1_COLOR || bs.dst_factor == SRC1_ALPHA) ? SRC_ALPHA : INV_SRC_ALPHA;
+	}
+	key.ps.src1_unclamped = (key.rt_format == WGPUTextureFormat_RGBA16Float || key.rt_format == WGPUTextureFormat_RGBA32Float) ? 1 : 0;
+	if (dst_reads_src1 || alpha_reads_src1)
+	{
+		cms.wa = 0;
+		bs.src_factor_alpha = CONST_ONE;
+		bs.dst_factor_alpha = CONST_ZERO;
+	}
+	key.ps.no_color1 = 1;
+	key.cms = cms.key;
+	key.blend = bs.key;
+	return alpha_pass;
+}
+
 std::string GSDeviceWebGPU::TFXPipelineLabel(const TFXPipelineKey& key)
 {
 	return fmt::format("tfx {:02x}/{:016x}_{:016x} b{:08x} d{:02x} m{:x} t{} rt{} ds{}", key.vs, key.ps.key_hi,
@@ -565,10 +645,19 @@ GSDeviceWebGPU::PendingTFXPipeline GSDeviceWebGPU::StartTFXPipeline(const TFXPip
 		ds.stencilFront.compare = WGPUCompareFunction_Equal;
 		ds.stencilFront.failOp = WGPUStencilOperation_Keep;
 		ds.stencilFront.depthFailOp = WGPUStencilOperation_Keep;
-		ds.stencilFront.passOp = dss.date_one ? WGPUStencilOperation_Zero : WGPUStencilOperation_Keep;
+		if (dss.date_one)
+		{
+			// A colour pass and its alpha pass must take the same one fragment: each counts up, and the alpha
+			// pass looks for the colour pass's count (SendHWDraw()).
+			ds.stencilFront.passOp = (key.dss & DSS_COUNT_PASSES) ? WGPUStencilOperation_IncrementClamp : WGPUStencilOperation_Zero;
+		}
+		else
+		{
+			ds.stencilFront.passOp = WGPUStencilOperation_Keep;
+		}
 		ds.stencilBack = ds.stencilFront;
-		ds.stencilReadMask = 1;
-		ds.stencilWriteMask = 1;
+		ds.stencilReadMask = 3;
+		ds.stencilWriteMask = 3;
 	}
 	else
 	{
@@ -650,12 +739,30 @@ bool GSDeviceWebGPU::TakeTFXPipeline(const TFXPipelineKey& key, PendingTFXPipeli
 		m_tfx_async_ms += ms;
 	}
 
+	if (pipeline)
+		m_tfx_created++;
+	else
+		NoteTFXFailure();
 	if (!pipeline)
 		Console.ErrorFmt("WebGPU: {} could not be created; its draws are skipped.", TFXPipelineLabel(key));
 	else if (ms > 250.0)
 		Console.WriteLnFmt("WebGPU: {} took {:.0f} ms", TFXPipelineLabel(key), ms);
 	m_tfx_pipelines.emplace(key, TFXPipeline{pipeline, p.logged});
 	return true;
+}
+
+void GSDeviceWebGPU::NoteTFXFailure()
+{
+	// A browser that refuses every pipeline would show no picture at all: the software renderer draws one.
+	static constexpr u32 FAILURES_TO_GIVE_UP = 8;
+	m_tfx_failed++;
+	if (m_tfx_created != 0 || m_tfx_failed != FAILURES_TO_GIVE_UP)
+		return;
+	WebGPUHost::SetHWUnsupported("the browser could not build the GPU renderer's shaders");
+	Host::RunOnCPUThread([]() {
+		if (MTGS::IsOpen())
+			MTGS::SetSoftwareRendering(true, EmuConfig.GS.InterlaceMode, false);
+	});
 }
 
 void GSDeviceWebGPU::DropTFXPending(PendingTFXPipeline& p)
@@ -875,7 +982,7 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 	// each selector bit turns on, the blend, depth and colour mask fields each bit sets, and the texture
 	// format values. TFX_KEY_FORMAT covers the code: bump it when MakeTFXKey() or StartTFXPipeline()
 	// change how a key maps to a pipeline.
-	static constexpr u32 TFX_KEY_FORMAT = 1;
+	static constexpr u32 TFX_KEY_FORMAT = 2;
 	u64 h = 0xcbf29ce484222325ull;
 	auto bytes = [&h](const void* data, size_t size) {
 		for (size_t i = 0; i < size; i++)
@@ -897,6 +1004,7 @@ u64 GSDeviceWebGPU::ComputeTFXKeyVersion() const
 	};
 
 	value(TFX_KEY_FORMAT);
+	value(m_has_dual_source ? 1 : 0);
 	value(WebGPUHost::TFX_KEY_BYTES);
 	const TFXPipelineKey k;
 	const u8* base = reinterpret_cast<const u8*>(&k);
@@ -1159,7 +1267,7 @@ void GSDeviceWebGPU::BeginAttachmentPass(GSTextureWebGPU* rt, GSTextureWebGPU* d
 }
 
 bool GSDeviceWebGPU::ApplyTFXState(WGPURenderPipeline pipeline, const GSHWDrawConfig& config, WGPUBindGroup group1,
-	WGPUBindGroup group2)
+	WGPUBindGroup group2, u32 stencil_ref)
 {
 	if (!m_pass || !pipeline)
 		return false;
@@ -1228,10 +1336,10 @@ bool GSDeviceWebGPU::ApplyTFXState(WGPURenderPipeline pipeline, const GSHWDrawCo
 		wgpuRenderPassEncoderSetBlendConstant(m_pass, &col);
 		m_pass_blend_constant = config.blend.constant;
 	}
-	if (m_pass_ds && HasStencil(m_pass_ds->GetNativeFormat()) && m_pass_stencil_ref != 1)
+	if (m_pass_ds && HasStencil(m_pass_ds->GetNativeFormat()) && m_pass_stencil_ref != stencil_ref)
 	{
-		wgpuRenderPassEncoderSetStencilReference(m_pass, 1);
-		m_pass_stencil_ref = 1;
+		wgpuRenderPassEncoderSetStencilReference(m_pass, stencil_ref);
+		m_pass_stencil_ref = stencil_ref;
 	}
 	return true;
 }
@@ -1267,9 +1375,9 @@ void GSDeviceWebGPU::FeedbackCopy(const GSHWDrawConfig& config, GSTextureWebGPU*
 	}
 }
 
-void GSDeviceWebGPU::SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipeline, GSTextureWebGPU* draw_rt,
-	GSTextureWebGPU* draw_ds, GSTextureWebGPU* rt_clone, GSTextureWebGPU* ds_clone, bool one_barrier, bool full_barrier,
-	int stencil_clear)
+void GSDeviceWebGPU::SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipeline, WGPURenderPipeline alpha_pipeline,
+	GSTextureWebGPU* draw_rt, GSTextureWebGPU* draw_ds, GSTextureWebGPU* rt_clone, GSTextureWebGPU* ds_clone,
+	bool one_barrier, bool full_barrier, int stencil_clear)
 {
 	GSTextureWebGPU* tex = static_cast<GSTextureWebGPU*>(config.tex);
 	if (config.tex_hazard == GSHWDrawConfig::TEX_HAZARD_RT && rt_clone)
@@ -1298,6 +1406,13 @@ void GSDeviceWebGPU::SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipel
 		}
 	};
 
+	auto draw = [&](u32 offset, u32 count) {
+		if (ApplyTFXState(pipeline, config, group1, group2, 1))
+			DrawTFX(config, offset, count);
+		if (alpha_pipeline && ApplyTFXState(alpha_pipeline, config, group1, group2, config.depth.date_one ? 2 : 1))
+			DrawTFX(config, offset, count);
+	};
+
 	if (full_barrier && config.drawlist && !config.drawlist->empty())
 	{
 		const u32 draw_list_size = static_cast<u32>(config.drawlist->size());
@@ -1313,8 +1428,7 @@ void GSDeviceWebGPU::SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipel
 			const GSVector4i bbox = config.drawlist_bbox->at(n).rintersect(config.drawarea);
 			FeedbackCopy(config, draw_rt, rt_clone, draw_ds, ds_clone, bbox);
 			ensure_pass();
-			if (ApplyTFXState(pipeline, config, group1, group2))
-				DrawTFX(config, p, count);
+			draw(p, count);
 			p += count;
 		}
 		return;
@@ -1346,8 +1460,7 @@ void GSDeviceWebGPU::SendHWDraw(GSHWDrawConfig& config, WGPURenderPipeline pipel
 	}
 
 	ensure_pass();
-	if (ApplyTFXState(pipeline, config, group1, group2))
-		DrawTFX(config, 0, config.nindices);
+	draw(0, config.nindices);
 }
 
 void GSDeviceWebGPU::SetupDATE(GSTextureWebGPU* rt, GSTextureWebGPU* ds, SetDATM datm, const GSVector4i& bbox)
@@ -1549,19 +1662,37 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 	mp_ps.no_color1 = config.blend_multi_pass.no_color1;
 	mp_ps.blend_hw = config.blend_multi_pass.blend_hw;
 	mp_ps.dither = config.blend_multi_pass.dither;
-	TFXPipelineKey keys[3];
-	WGPURenderPipeline pipelines[3] = {};
+	TFXPipelineKey keys[6];
+	WGPURenderPipeline pipelines[6] = {};
 	u32 num_keys = 0;
-	keys[num_keys++] = MakeTFXKey(config, config.ps, config.blend, config.colormask, config.depth, draw_rt, draw_ds);
-	const u32 mp_index = config.blend_multi_pass.enable ? num_keys++ : 0;
-	if (mp_index)
-		keys[mp_index] = MakeTFXKey(config, mp_ps, config.blend_multi_pass.blend, config.colormask, config.depth, draw_rt, draw_ds);
-	const u32 ap_index = config.alpha_second_pass.enable ? num_keys++ : 0;
-	if (ap_index)
+	// Adds a pass's pipeline and, without dual-source blending, that of the alpha pass it may need.
+	auto add_pass = [&](const TFXPipelineKey& key, u32* alpha_index) {
+		const u32 index = num_keys++;
+		keys[index] = key;
+		TFXPipelineKey alpha_key;
+		if (SplitDualSource(keys[index], &alpha_key))
+		{
+			*alpha_index = num_keys++;
+			keys[*alpha_index] = alpha_key;
+			m_split_passes++;
+		}
+		return index;
+	};
+	u32 alpha_index = 0, mp_alpha_index = 0, ap_alpha_index = 0;
+	add_pass(MakeTFXKey(config, config.ps, config.blend, config.colormask, config.depth, draw_rt, draw_ds), &alpha_index);
+	u32 mp_index = 0;
+	if (config.blend_multi_pass.enable)
 	{
-		keys[ap_index] = MakeTFXKey(config, config.alpha_second_pass.ps, config.blend, config.alpha_second_pass.colormask,
-			config.alpha_second_pass.depth, draw_rt, draw_ds);
+		mp_index = add_pass(MakeTFXKey(config, mp_ps, config.blend_multi_pass.blend, config.colormask, config.depth, draw_rt, draw_ds),
+			&mp_alpha_index);
 	}
+	u32 ap_index = 0;
+	if (config.alpha_second_pass.enable)
+	{
+		ap_index = add_pass(MakeTFXKey(config, config.alpha_second_pass.ps, config.blend, config.alpha_second_pass.colormask,
+			config.alpha_second_pass.depth, draw_rt, draw_ds), &ap_alpha_index);
+	}
+	auto alpha_pipeline = [&](u32 index) { return index ? pipelines[index] : nullptr; };
 	auto finish_colclip = [&]() {
 		if (!colclip_rt)
 			return;
@@ -1628,7 +1759,7 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 	if (config.pal)
 		PrepareForSampling(static_cast<GSTextureWebGPU*>(config.pal));
 
-	SendHWDraw(config, pipeline, draw_rt, draw_ds, rt_clone, ds_clone, config.require_one_barrier,
+	SendHWDraw(config, pipeline, alpha_pipeline(alpha_index), draw_rt, draw_ds, rt_clone, ds_clone, config.require_one_barrier,
 		config.require_full_barrier && m_features.multidraw_fb_copy, stencil_clear);
 
 	if (config.blend_multi_pass.enable)
@@ -1638,7 +1769,7 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 		mp_config.ps = mp_ps;
 		mp_config.blend = config.blend_multi_pass.blend;
 		if (mp)
-			SendHWDraw(mp_config, mp, draw_rt, draw_ds, rt_clone, ds_clone, false, false, -1);
+			SendHWDraw(mp_config, mp, alpha_pipeline(mp_alpha_index), draw_rt, draw_ds, rt_clone, ds_clone, false, false, -1);
 	}
 
 	if (config.alpha_second_pass.enable)
@@ -1655,7 +1786,7 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 		ap_config.depth = config.alpha_second_pass.depth;
 		if (ap)
 		{
-			SendHWDraw(ap_config, ap, draw_rt, draw_ds, rt_clone, ds_clone,
+			SendHWDraw(ap_config, ap, alpha_pipeline(ap_alpha_index), draw_rt, draw_ds, rt_clone, ds_clone,
 				config.alpha_second_pass.require_one_barrier && m_features.multidraw_fb_copy,
 				config.alpha_second_pass.require_full_barrier && m_features.multidraw_fb_copy, -1);
 		}

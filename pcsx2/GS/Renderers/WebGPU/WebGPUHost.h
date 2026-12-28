@@ -43,6 +43,11 @@ namespace WebGPUHost
 	/// before pipelines were created in the background (for pixel-exact comparisons). The default,
 	/// false, waits a few milliseconds and skips the draw if the pipeline is still not ready.
 	void SetPipelinesWait(bool always);
+
+	/// Tests: false makes the HW renderer blend as on a GPU without dual-source blending.
+	void SetDualSourceAllowed(bool allowed);
+	bool DualSourceAllowed();
+
 	bool PipelinesWait();
 
 	/// Per-game TFX pipeline lists (pcsx2-wasm/README.md, "Pipeline lists"): blocks of TFX pipeline keys
@@ -93,8 +98,8 @@ namespace WebGPUHost
 	const char* FailureReason();
 	bool FailureWasNoAdapter();
 
-	/// The device works for presenting but lacks what the hardware renderer needs (dual-source
-	/// blending): the GS then draws with the SW renderer through it. Empty when the HW renderer can run.
+	/// The device works for presenting but not for the hardware renderer: the GS then draws with the SW
+	/// renderer through it. Empty when the HW renderer can run.
 	void SetHWUnsupported(std::string reason);
 	const std::string& HWUnsupported();
 

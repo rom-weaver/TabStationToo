@@ -79,11 +79,16 @@
 			}
 		}
 
+		// The renderer the GS opened, for the performance line.
+		function showRenderer({ hw, reason }) {
+			renderer = `${hw ? 'hardware' : 'software'}${reason ? ` (${reason})` : ''}`;
+		}
+
 		// WebGPU frames: ImageBitmaps the GS thread posts.
 		function onFramePort(port) {
 			port.onmessage = ({ data }) => {
 				if (data && data.type === 'mode') {
-					renderer = data.hw ? 'hardware' : 'software';
+					showRenderer(data);
 					log(`graphics: hw=${!!data.hw} webgpu=${!!data.webgpu} ${data.reason || ''}`);
 				}
 				if (!data || data.type !== 'frame' || !data.bitmap)
@@ -426,8 +431,8 @@
 			canvas: undefined,
 			callbacks: options.callbacks,
 			tstFramePort: onFramePort,
-			tstGpuMode: ({ hw, reason }) => {
-				renderer = `${hw ? 'hardware' : 'software'}${reason ? ` (${reason})` : ''}`;
+			tstGpuMode: (mode) => {
+				showRenderer(mode);
 				log(`Renderer: ${renderer}`);
 			},
 			tstGpuFallback: (reason) => {

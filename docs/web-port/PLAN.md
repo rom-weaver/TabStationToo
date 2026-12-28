@@ -368,7 +368,7 @@ Done: `ARCH_WASM`/`SIMD_SSE` (`common/Pcsx2Defs.h`, `cmake/BuildParameters.cmake
 8. **`tfx.wgsl` generator** (XL).
 9. **Pipelines** (M). `createRenderPipelineAsync` everywhere. In WebGPU an invalid pipeline invalidates the whole encoder, unlike Vulkan's skip-the-draw (`GSDeviceVK.cpp:5233-5236`). Skip the draw while a pipeline is pending.
 10. **Readbacks** (L). JSPI `Flush`. Web default `HWDownloadMode=Unsynchronized`. Deferred screenshots and thumbnails.
-11. **Dual-source gate** (M). `FeatureSupport::dual_source_blend`. Fail clearly without it, then design the `UseDebugBlend`-based fallback for Safari and iOS.
+11. **Dual-source gate** (M). `FeatureSupport::dual_source_blend`. Done without the flag: the device splits the passes that need it (WEBGPU-DESIGN §10.5).
 12. **Device loss** (M). Watch `device.lost`, return `PresentResult::DeviceLost` from BeginPresent, and implement async re-acquisition (`requestAdapter` + `requestDevice`; an adapter is consumed once a device exists) inside GSreopen under JSPI, or in the GPU-owner worker for plan B (`GSRenderer.cpp:552-567`).
 
 **Exit:**
@@ -412,7 +412,7 @@ Done: `ARCH_WASM`/`SIMD_SSE` (`common/Pcsx2Defs.h`, `cmake/BuildParameters.cmake
 |---|---|---|---|---|
 | JSPI does not work (or is unsafe) for a long-lived suspended Emscripten pthread with WebGPU | Medium | High: no readback, no present (M4 only; M2–M3 do not depend on it) | Plan B: GPU-owner worker with a command stream; `transferToImageBitmap` presentation | M4 opening spike (and the week-1 throwaway): MTGS pthread requests a device, clears the canvas each VSync and suspends in `WaitForWork`. Chrome, Firefox 153, Safari 27. |
 | Interpreter speed stays far below playable even with decode caches | High | High | Ship the interpreter as the accuracy baseline; publish per-game expectations; JIT in M5 | M1 native profile, M1 limiter-off/null-renderer wasm rerun, and a Release browser run of 3 games at default settings |
-| No dual-source blending in Safari and all iOS browsers | Certain (today) | Medium | Require the feature, then a `UseDebugBlend` fallback | Count SRC1 draws per frame on desktop dumps |
+| No dual-source blending in Safari and all iOS browsers | Certain (until builds after 2026-11-04 ship) | Low | Done: a colour pass and an alpha pass (WEBGPU-DESIGN §10.5) | Count SRC1 draws per frame on desktop dumps |
 | WebGPU device loss (GPU-process crash, driver reset, mobile backgrounding, OOM) | Medium | High: today's sync `GSreopen` path cannot work; `pxFailRel` on failure | Async re-acquisition under JSPI or in the GPU-owner worker; error scopes on texture creation | M4: `device.destroy()` and `chrome://gpucrash` during gameplay |
 | Readback-heavy titles stall (`cpuSpriteRenderBW` and others) | Medium | Medium–High | Unsynchronized default; per-game overrides; deferred readbacks | M4: GSPerfMon Readbacks per frame on 10 titles with `gsrunner` |
 | Wrong rendering from non-coherent VRAM mirrors | Medium | Medium (silent) | `PAHelper` masking; dump diffs | M2 VRAM audit with wrap-heavy dumps |

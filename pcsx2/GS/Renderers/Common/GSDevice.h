@@ -816,6 +816,12 @@ struct alignas(16) GSHWDrawConfig
 				// ROVs
 				u32 rov_color : 1;
 				PS_ROV_DEPTH rov_depth : 2;
+
+				// Blending without dual-source blending (set by GSDeviceWebGPU only).
+				u32 src1_src       : 2; // colour is scaled in the shader: 1 by the second output, 2 by one minus it
+				u32 src1_dst       : 1; // alpha carries the second output, for the destination's blend factor
+				u32 src1_unclamped : 1; // the target holds values outside 0-1
+				u32 alpha_only     : 1; // this pass writes only alpha
 			};
 
 			struct

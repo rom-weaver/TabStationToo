@@ -269,17 +269,17 @@ static void GSClampUpscaleMultiplier(Pcsx2Config::GSOptions& config)
 static bool OpenGSRenderer(GSRendererType renderer, u8* basemem)
 {
 #ifdef __EMSCRIPTEN__
-	// The HW renderer needs the WebGPU device with dual-source blending; without the device (no
-	// adapter) the GS draws with the SW renderer on the null device (the page's 2D canvas), without
-	// the feature with the SW renderer presenting through the WebGPU device.
+	// The HW renderer needs the WebGPU device; without it (no adapter) the GS draws with the SW renderer
+	// on the null device (the page's 2D canvas). When the device cannot run the HW renderer, the SW
+	// renderer presents through it.
 	const bool webgpu = g_gs_device->GetRenderAPI() == RenderAPI::WebGPU;
 	std::string why;
 	if (!webgpu)
 		why = WebGPUHost::IsAvailable() ? WebGPUHost::FailureReason() : "";
+	else
+		why = WebGPUHost::HWUnsupported();
 	if (renderer == GSRendererType::WebGPU && (!webgpu || !WebGPUHost::HWUnsupported().empty()))
 	{
-		if (webgpu)
-			why = WebGPUHost::HWUnsupported();
 		Console.WarningFmt("GS: the hardware renderer cannot run ({}), using the software renderer.",
 			why.empty() ? "no WebGPU device" : why);
 		renderer = GSRendererType::SW;

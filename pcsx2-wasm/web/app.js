@@ -1066,6 +1066,8 @@
 			args.push('-gs-idle', 'block');
 		if (params.get('pipelines') === 'wait')
 			args.push('-gs-pipelines', 'wait');
+		if (params.get('dualsource') === '0')
+			args.push('-gs-dual-source', '0');
 		if (params.get('unlimited') === '1')
 			args.push('-unlimited');
 		if (params.get('eejit') === '0')
@@ -8676,10 +8678,8 @@
 		pictureRadios: [...document.querySelectorAll('input[name="gfx-picture"]')],
 		pictureNote: $('gfx-picture-note'),
 	};
-	// The HW renderer's one hard requirement, then the features it uses when they are there
-	// (GSDeviceWebGPU::CreateInstanceAndDevice()).
-	const GFX_REQUIRED = ['dual-source-blending'];
-	const GFX_OPTIONAL = ['depth32float-stencil8', 'texture-compression-bc', 'float32-filterable', 'float32-blendable',
+	// The features the HW renderer uses when they are there (GSDeviceWebGPU::CreateInstanceAndDevice()).
+	const GFX_OPTIONAL = ['dual-source-blending', 'depth32float-stencil8', 'texture-compression-bc', 'float32-filterable', 'float32-blendable',
 		'primitive-index', 'texture-formats-tier1'];
 	let gfxChecking = false;
 
@@ -8808,11 +8808,10 @@
 			}
 			const info = adapter.info || {};
 			const gpuName = [info.vendor, info.architecture, info.description].filter(Boolean).join(' ') || 'unknown GPU';
-			const missingRequired = GFX_REQUIRED.filter((f) => !adapter.features.has(f));
 			const missingOptional = GFX_OPTIONAL.filter((f) => !adapter.features.has(f));
 			let device = null, refused = '';
 			try {
-				device = await adapter.requestDevice({ requiredFeatures: [...GFX_REQUIRED, ...GFX_OPTIONAL].filter((f) => adapter.features.has(f)) });
+				device = await adapter.requestDevice({ requiredFeatures: GFX_OPTIONAL.filter((f) => adapter.features.has(f)) });
 			} catch (e) {
 				refused = String(e && e.message || e);
 			}
@@ -8821,8 +8820,6 @@
 			const lines = [];
 			if (!device)
 				lines.push(`The browser gave an adapter (${gpuName}) but refused a device: ${refused || 'no reason given'}.`);
-			else if (missingRequired.length)
-				lines.push(`WebGPU works on ${gpuName}, but it lacks ${missingRequired.join(', ')}, which the GPU renderer needs: the picture is drawn in software and shown through WebGPU.`);
 			else
 				lines.push(`WebGPU works on ${gpuName}${info.isFallbackAdapter || adapter.isFallbackAdapter ? ' (a software fallback adapter, slow)' : ''}. The GPU renderer can run.`);
 			if (device && missingOptional.length)
