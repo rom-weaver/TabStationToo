@@ -194,6 +194,7 @@ addToLibrary({
     device.lost.then(() => {
       off = true;
       stop();
+      for (const job of waiting.splice(0)) job.create();
     });
     return count;
   },

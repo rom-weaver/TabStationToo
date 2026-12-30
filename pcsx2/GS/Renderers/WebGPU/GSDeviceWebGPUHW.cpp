@@ -31,6 +31,8 @@ namespace
 	constexpr u32 PS_CB_SIZE = sizeof(GSHWDrawConfig::PSConstantBuffer);
 	constexpr u32 VS_CB_SLOT = (VS_CB_SIZE + UNIFORM_SLOT - 1) / UNIFORM_SLOT * UNIFORM_SLOT;
 	constexpr u32 PS_CB_SLOT = (PS_CB_SIZE + UNIFORM_SLOT - 1) / UNIFORM_SLOT * UNIFORM_SLOT;
+	// Three passes per draw, each with an alpha pass when there is no dual-source blending.
+	constexpr u32 MAX_DRAW_PIPELINES = 6;
 	// A draw whose TFX pipeline is not ready waits this long for it, then is skipped while the pipeline
 	// is created in the background (WebGPUHost::PipelinesWait() restores waiting to the end) ...
 	constexpr double TFX_PIPELINE_WAIT_MS = 3.0;
@@ -809,8 +811,9 @@ bool GSDeviceWebGPU::GetTFXPipelines(const TFXPipelineKey* keys, u32 count, WGPU
 
 	// Start what is not being created yet. The keys are logged in the order draws first ask for them,
 	// the order a later boot of the game prewarms them in.
-	PendingTFXPipeline* wait_for[3] = {};
+	PendingTFXPipeline* wait_for[MAX_DRAW_PIPELINES] = {};
 	u32 waits = 0;
+	pxAssert(count <= MAX_DRAW_PIPELINES);
 	for (u32 i = 0; i < count; i++)
 	{
 		if (m_tfx_pipelines.find(keys[i]) != m_tfx_pipelines.end())
@@ -842,7 +845,7 @@ bool GSDeviceWebGPU::GetTFXPipelines(const TFXPipelineKey* keys, u32 count, WGPU
 	const double limit = always ? PipelineTimeoutMs() : std::min(TFX_PIPELINE_WAIT_MS, m_tfx_wait_budget_ms);
 	for (;;)
 	{
-		WGPUFutureWaitInfo infos[3];
+		WGPUFutureWaitInfo infos[MAX_DRAW_PIPELINES];
 		u32 n = 0;
 		for (u32 i = 0; i < waits; i++)
 		{
@@ -1663,8 +1666,8 @@ void GSDeviceWebGPU::RenderHW(GSHWDrawConfig& config)
 	mp_ps.no_color1 = config.blend_multi_pass.no_color1;
 	mp_ps.blend_hw = config.blend_multi_pass.blend_hw;
 	mp_ps.dither = config.blend_multi_pass.dither;
-	TFXPipelineKey keys[6];
-	WGPURenderPipeline pipelines[6] = {};
+	TFXPipelineKey keys[MAX_DRAW_PIPELINES];
+	WGPURenderPipeline pipelines[MAX_DRAW_PIPELINES] = {};
 	u32 num_keys = 0;
 	// Adds a pass's pipeline and, without dual-source blending, that of the alpha pass it may need.
 	auto add_pass = [&](const TFXPipelineKey& key, u32* alpha_index) {
