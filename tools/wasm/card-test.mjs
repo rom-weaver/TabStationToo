@@ -5,7 +5,8 @@
 // Tests that no save is lost where a memory card goes wrong (docs/web-port/UI-SPEC.md §14). The cases:
 // - a linked .ps2 file that cannot be written, or that changed on disk;
 // - a page left before the file was written;
-// - a browser that cannot store the card.
+// - a browser that cannot store the card;
+// - a ?card= card for a slot that already holds one.
 // A host page's card (?embed=1) reaches the host page, also while another tab keeps the cards.
 // It leaves the remembered cards as they were.
 // Also tests that a disc dropped on the page changes the disc of a running game (§10).
@@ -106,11 +107,12 @@ const HELPERS = `
 	});
 	const act = (slot, name) => document.querySelector('#card-menu-' + (slot + 1) + ' [data-act="' + name + '"]').click();
 	const menu = async (slot) => { document.getElementById('card-menu-' + (slot + 1)).showPopover(); await wait(100); };
-	const unplug = async () => { await menu(0); act(0, 'unplug'); return until(() => !cardIn(0)); };
-	const plug = async (name) => {
-		await menu(0);
-		[...document.querySelectorAll('#card-menu-1 .card-pick')].find((b) => b.querySelector('.card-pick-name').textContent === name).click();
-		return until(() => cardIn(0) === name);
+	const unplug = async (slot = 0) => { await menu(slot); act(slot, 'unplug'); return until(() => !cardIn(slot)); };
+	const plug = async (name, slot = 0) => {
+		await menu(slot);
+		[...document.querySelectorAll('#card-menu-' + (slot + 1) + ' .card-pick')]
+			.find((b) => b.querySelector('.card-pick-name').textContent === name).click();
+		return until(() => cardIn(slot) === name);
 	};
 	const remembered = () => new Promise((resolve) => {
 		const open = indexedDB.open('pcsx2-web-cards');
@@ -287,6 +289,46 @@ const SECOND_TAB = `(async () => {${HELPERS}${HOST}
 	return r;
 })()`;
 
+// A top-level page with ?card=other.ps2 while slot 1 holds another card. Each visit follows the one before.
+const URL_CARD = (checks) => `(async () => {${HELPERS}
+	await until(() => cards().loaded);
+	const others = () => cards().library.map((c) => c.name).filter((n) => n.startsWith('other')).join();
+	${checks}
+	return r;
+})()`;
+
+const URL_CARD_FIRST = URL_CARD(`
+	r['?card= takes slot 1 from the card there'] = cardIn(0) === 'other' && played() === 'OOOO';
+	r['the card that was there stays in the library with its save'] = (await stored()).linked === 'FFFF';
+	save('PPPP');
+	await until(async () => (await stored()).other === 'PPPP');
+	await unplug();
+	await plug('linked');
+`);
+
+const URL_CARD_AGAIN = URL_CARD(`
+	r['a repeat ?card= visit plugs in the same card with its save'] = cardIn(0) === 'other' && played() === 'PPPP';
+	r['and adds no card'] = others() === 'other';
+	await unplug();
+	await plug('other', 1);
+`);
+
+const URL_CARD_FROM_SLOT_2 = URL_CARD(`
+	r['?card= moves its card from slot 2 to slot 1'] = cardIn(0) === 'other' && !cardIn(1) && played() === 'PPPP';
+`);
+
+const URL_CARD_CHANGED = URL_CARD(`
+	r['a changed ?card= file is a new card'] = cardIn(0) === 'other (2)' && played() === 'QQQQ';
+	r['and the earlier one keeps its save'] = (await stored()).other === 'PPPP';
+`);
+
+// The address of a card image with a mark, good while the page that made it is open.
+const CARD_URL = (text) => `(() => {
+	const bytes = new Uint8Array(8650752).fill(0xff);
+	bytes.set(new TextEncoder().encode('${text}'), 4096);
+	return URL.createObjectURL(new Blob([bytes]));
+})()`;
+
 async function main() {
 	const opts = parseArgs(process.argv.slice(2));
 	const work = mkdtempSync(path.join(tmpdir(), "tabstationtoo-card-"));
@@ -378,6 +420,18 @@ async function main() {
 		await run(first, host, EMBED_VISIT);
 		await run(first, player, AFTER_EMBED_VISIT);
 		await run(await openTab(), host, SECOND_TAB);
+		const maker = await openTab();
+		await send("Page.navigate", { url: host }, maker);
+		await sleep(1000);
+		const cardPage = async (text) => {
+			const { result } = await send("Runtime.evaluate", { expression: CARD_URL(text), returnByValue: true }, maker);
+			return `${player}&cardname=other&card=${encodeURIComponent(result.value)}`;
+		};
+		const other = await cardPage("OOOO");
+		await run(first, other, URL_CARD_FIRST);
+		await run(first, other, URL_CARD_AGAIN);
+		await run(first, other, URL_CARD_FROM_SLOT_2);
+		await run(first, await cardPage("QQQQ"), URL_CARD_CHANGED);
 		results.push(["no uncaught exceptions", errors.length === 0]);
 		for (const [name, ok] of results) console.log(`  ${ok ? "pass" : "FAIL"}  ${name}`);
 		for (const e of errors) console.log(`  error: ${e}`);
