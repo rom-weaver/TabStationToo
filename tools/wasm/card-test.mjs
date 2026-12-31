@@ -2,10 +2,14 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-// Tests that no save is lost where a memory card goes wrong (docs/web-port/UI-SPEC.md §14): a linked .ps2 file that
-// cannot be written, one that changed on disk, a page left before the file was written, and a browser that cannot
-// store the card; a host page's card (?embed=1) reaches the host page, also while another tab keeps the cards, and
-// leaves the remembered cards as they were. Also that a disc dropped on the page changes the disc of a running game (§10). Boots a BIOS in
+// Tests that no save is lost where a memory card goes wrong (docs/web-port/UI-SPEC.md §14). The cases:
+// - a linked .ps2 file that cannot be written, or that changed on disk;
+// - a page left before the file was written;
+// - a browser that cannot store the card.
+// A host page's card (?embed=1) reaches the host page, also while another tab keeps the cards.
+// It leaves the remembered cards as they were.
+// Also tests that a disc dropped on the page changes the disc of a running game (§10).
+// Boots a BIOS in
 // headless Chrome; the "game" writes the card through the emulator's file system (Module.FS), and the linked file is
 // one in the origin private file system, handed over by a mocked showOpenFilePicker(). No dependencies: Node 22+
 // (global WebSocket), Python 3 (tools/wasm/serve.py) and Chrome. A BIOS comes from you.
@@ -108,7 +112,7 @@ const HELPERS = `
 	const r = {};
 `;
 
-// A host page with the player in a frame and a card of its own (README "Embedding"). The frame takes this page's
+// A host page with the player in a frame and its own card (README "Embedding"). The frame takes this page's
 // address parameters.
 const HOST = `
 	const events = [];
@@ -335,7 +339,7 @@ async function main() {
 		};
 		const query = `?bios=dev-bios/${encodeURIComponent(opts.bios)}&renderer=sw&mute=1`;
 		const player = `${origin}/index.html${query}`;
-		// Any page of the site will do as the host page; Chrome shows a style sheet as a document.
+		// Any page of the site works as the host page. Chrome shows a style sheet as a document.
 		const host = `${origin}/style.css${query}`;
 		const first = await openTab();
 		const results = [];

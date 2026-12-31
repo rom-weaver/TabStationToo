@@ -4653,8 +4653,8 @@
 		updateUnloadGuard();
 	}
 
-	// Only while a write is not in IndexedDB or with the host page yet: a beforeunload listener also keeps the page
-	// out of the back/forward cache in some browsers.
+	// Only while a write is not in IndexedDB or with the host page. A beforeunload listener
+	// also keeps the page out of the back/forward cache in some browsers.
 	function updateUnloadGuard() {
 		const host = pluggedHostCard();
 		const on = memcards.libraryGuard || !!(host && host.unposted);
@@ -5196,8 +5196,8 @@
 	}
 
 	// The ?card= card of ?embed=1, in slot 1 in place of any card plugged there: kept in memory, never in the card
-	// library, and each copy goes to the host page instead (tabstationtoo:card-saved), which keeps it. The library
-	// goes on remembering what slot 1 held before.
+	// library, and each copy goes to the host page instead (tabstationtoo:card-saved), which keeps it. In the tab that
+	// keeps the cards, the library still remembers what slot 1 held before.
 	async function plugHostCard(file) {
 		if (file.size !== CARD_BYTES)
 			return CARD_COPY.notCard;
