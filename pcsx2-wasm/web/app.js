@@ -4166,6 +4166,7 @@
 		// Writes are counted (FS.write on a card file): what the game wrote since the last copy is unsaved.
 		writes: 0, savedWrites: 0, dirty: new Set(), loading: false,
 		failures: 0, retryAt: 0, gaveUp: false, visitOnly: false,
+		libraryGuard: false, // the library's cards ask for the unload guard (updateUnloadGuard)
 	};
 
 	// The library. slots[i] / last[i]: card ids or null. boot[i]: the bytes of the card a slot holds at start-up,
@@ -4175,6 +4176,7 @@
 		boot: [null, null], fsReady: false, pending: [null, null], reqSeq: 0, statusPtr: 0,
 		writeDot: [0, 0], dotTimer: [0, 0], busyOp: [false, false], persistAsked: false,
 		keptRetryAt: 0, keptBusy: false,
+		borrowed: null, // what slot 1 held before the host page's card (plugHostCard)
 	};
 
 	const cardFile = (id) => `${id}.ps2`;
@@ -4302,6 +4304,10 @@
 		if (!memcards.owner || !memcards.persistent)
 			return Promise.resolve();
 		const meta = { slots: cards.slots.slice(), last: cards.last.slice() };
+		if (cards.borrowed) { // the host page's card has slot 1 for this visit only (plugHostCard)
+			meta.slots[0] = cards.borrowed.slot;
+			meta.last[0] = cards.borrowed.last;
+		}
 		return cardTx('meta', 'readwrite', (tx) => tx.objectStore('meta').put(meta, CARD_META_KEY))
 			.catch((err) => pageLog(`Could not remember which cards are plugged in: ${errorText(err)}`, 'warn'));
 	}
@@ -4453,7 +4459,7 @@
 			memcards.owner = owner;
 			memcards.otherTab = !owner;
 			if (!owner)
-				pageLog('TabStationToo is open in another tab, which keeps the memory cards: saves in this tab last for this visit only.', 'warn');
+				pageLog('TabStationToo is open in another tab, which keeps the memory cards: this tab’s saves to them last for this visit only.', 'warn');
 			let meta = null;
 			try {
 				meta = await cardTx('meta', 'readonly', (tx) => tx.objectStore('meta').get(CARD_META_KEY));
@@ -4602,13 +4608,24 @@
 		FS.write = watched;
 	}
 
+	// The host page's card, while it is in a slot.
+	const pluggedHostCard = () => cards.slots.map((id) => cards.list.get(id)).find((c) => c && c.host);
+
 	function onMemcardWrite(path) {
-		memcards.changedAt = performance.now();
-		memcards.writes++;
-		memcards.dirty.add(path);
-		memcards.gaveUp = false; // a new save: try to keep it again
-		if (memcards.owner && memcards.persistent)
-			setMemcardGuard(true);
+		const host = pluggedHostCard();
+		if (host && path === cardPath(host.id)) {
+			// Not the library's to keep: it goes to the host page (postHostCard).
+			host.unposted = true;
+			host.changedAt = performance.now();
+			updateUnloadGuard();
+		} else {
+			memcards.changedAt = performance.now();
+			memcards.writes++;
+			memcards.dirty.add(path);
+			memcards.gaveUp = false; // a new save: try to keep it again
+			if (memcards.owner && memcards.persistent)
+				setMemcardGuard(true);
+		}
 		for (let i = 0; i < CARD_SLOTS; i++) {
 			if (cards.slots[i] && cardPath(cards.slots[i]) === path)
 				lightWriteDot(i);
@@ -4631,9 +4648,16 @@
 		e.returnValue = ''; // browsers before preventDefault() was honoured here
 	}
 
-	// Only while a write is not in IndexedDB yet: a beforeunload listener also keeps the page out of the
-	// back/forward cache in some browsers.
 	function setMemcardGuard(on) {
+		memcards.libraryGuard = on;
+		updateUnloadGuard();
+	}
+
+	// Only while a write is not in IndexedDB or with the host page. A beforeunload listener
+	// also keeps the page out of the back/forward cache in some browsers.
+	function updateUnloadGuard() {
+		const host = pluggedHostCard();
+		const on = memcards.libraryGuard || !!(host && host.unposted);
 		if (on === memcards.guarded)
 			return;
 		memcards.guarded = on;
@@ -4894,11 +4918,30 @@
 			pageLog(`Saved in this browser: ${c.name}.`);
 	}
 
+	// A save on the host page's card goes to that page, which keeps it. This needs neither IndexedDB nor the tab
+	// that keeps the memory cards.
+	function postHostCard(c) {
+		if (!c || !c.unposted)
+			return;
+		const bytes = readCardFile(c.id);
+		if (!bytes)
+			return;
+		c.unposted = false;
+		c.visitBytes = bytes;
+		const copy = bytes.slice();
+		embedPost({ type: 'tabstationtoo:card-saved', slot: slotOf(c.id), name: c.name, bytes: copy }, [copy.buffer]);
+		updateUnloadGuard();
+		pageLog(`Sent to the host page: ${c.name}.`);
+	}
+
 	function checkMemoryCards(now) {
 		checkPendingUnplugs();
+		const t = performance.now();
+		const host = pluggedHostCard();
+		if (host && (now || t - host.changedAt >= MEMCARD_QUIET_MS))
+			postHostCard(host);
 		if (!memcards.persistent || !memcards.owner)
 			return;
-		const t = performance.now();
 		retryKeptCards(t);
 		if (memcards.gaveUp) {
 			setMemcardGuard(memcards.syncing);
@@ -4914,6 +4957,8 @@
 	// last chance to keep the card), and its failure does not count toward giving up: a few quick tab switches
 	// say nothing new about IndexedDB, so only the timed copies decide that.
 	function persistMemoryCards(leaving = false) {
+		if (leaving)
+			postHostCard(pluggedHostCard());
 		if (!memcards.persistent || !memcards.owner || memcards.gaveUp || !cards.fsReady)
 			return;
 		if (memcards.syncing) {
@@ -4943,8 +4988,6 @@
 			c.diskBehind = !!c.handle; // until writeLinked() has written the file
 		cardTx(['cards', 'bytes'], 'readwrite', (tx) => {
 			for (const { c, bytes } of copies) {
-				if (c.host)
-					continue;
 				tx.objectStore('bytes').put(bytes, c.id);
 				tx.objectStore('cards').put(cardRecordForDb(c));
 			}
@@ -4962,14 +5005,8 @@
 				memcards.retryAt = 0;
 				if (copies.length)
 					pageLog(`Saved in this browser: ${copies.map((x) => x.c.name).join(', ')}.`);
-				for (const { c, bytes } of copies) {
+				for (const { c, bytes } of copies)
 					writeLinked(c, bytes);
-					if (!c.host)
-						continue;
-					c.visitBytes = bytes;
-					const copy = bytes.slice();
-					embedPost({ type: 'tabstationtoo:card-saved', slot: slotOf(c.id), name: c.name, bytes: copy }, [copy.buffer]);
-				}
 				if (memcards.visitOnly) {
 					memcards.visitOnly = false; // kept again: the card line says so
 					render();
@@ -5159,7 +5196,8 @@
 	}
 
 	// The ?card= card of ?embed=1, in slot 1 in place of any card plugged there: kept in memory, never in the card
-	// library, and each copy goes to the host page instead (tabstationtoo:card-saved), which keeps it.
+	// library, and each copy goes to the host page instead (tabstationtoo:card-saved), which keeps it. In the tab that
+	// keeps the cards, the library still remembers what slot 1 held before.
 	async function plugHostCard(file) {
 		if (file.size !== CARD_BYTES)
 			return CARD_COPY.notCard;
@@ -5170,6 +5208,7 @@
 			pageLog(`Could not read ${file.name}: ${errorText(err)}`, 'warn');
 			return CARD_COPY.unreadable;
 		}
+		cards.borrowed = { slot: cards.slots[0], last: cards.last[0] };
 		if (cards.slots[0])
 			await unplugCard(0);
 		const c = { id: newCardId(), name: freeCardName(file.name.replace(/\.ps2$/i, '')), created: Date.now(), used: Date.now(),
@@ -5730,9 +5769,11 @@
 
 	// The memory-card line of the disc title card's fine print.
 	function memcardParts() {
-		if (memcards.otherTab)
+		// The host page keeps its card's saves, whatever this browser can store.
+		const hostCardOnly = cards.slots.some(Boolean) && cards.slots.every((id) => !id || cards.list.get(id).host);
+		if (memcards.otherTab && !hostCardOnly)
 			return [DISC_COPY.savesOtherTab];
-		if (memcards.failed || memcards.visitOnly)
+		if ((memcards.failed || memcards.visitOnly) && !hostCardOnly)
 			return [DISC_COPY.savesVisit];
 		if (!cards.loaded)
 			return [];
