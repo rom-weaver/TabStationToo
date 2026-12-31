@@ -22,6 +22,17 @@ _vifT void vifTransferLoop(u32* &data) {
 	//VIF_LOG("Starting VIF%d loop, pSize = %x, stalled = %x", idx, pSize, vifX.vifstalled.enabled );
 	while (pSize > 0 && !vifX.vifstalled.enabled) {
 
+#ifdef ARCH_WASM
+		if (idx && !vifX.cmd && !vifX.pass && !vifX.irq)
+		{
+			const u32 size = pSize, done = vif1FastCodes(data, size);
+			data += done;
+			pSize = size - done;
+			if (done)
+				continue;
+		}
+#endif
+
 		if(!vifX.cmd) { // Get new VifCode
 
 			if(!vifXRegs.err.MII)

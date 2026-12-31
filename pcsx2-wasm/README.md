@@ -274,6 +274,13 @@ pad through `pcsx2web_test_pad_state`:
 node tools/wasm/pad-test.mjs --bios-dir DIR --bios FILE   # [--root build-wasm/bin] [--chrome PATH]
 ```
 
+`tools/wasm/card-test.mjs` (the same arguments) checks that no save is lost when a memory card's linked file cannot be
+written or changed on disk, when the page goes away before the file was written and when the browser cannot store the
+card, and that a disc dropped on the page changes the disc of a running game.
+
+`tools/wasm/wheel-test.mjs` (the same arguments, and `--shots DIR`) checks the racing wheels on the USB ports with a mocked
+wheel: plugging in, mapping, and which force feedback commands reach it.
+
 In Firefox (and Zen), quick gamepad taps can be lost unless `dom.gamepad.non_standard_events.enabled` is set to true in `about:config`: release builds hand the page some taps' press and release together, and only those (non-standard) events say which button it was. The Gamepad tab says so.
 
 In Firefox (and Zen) `transferToImageBitmap()` drops a WebGPU canvas's configuration, so the GS configures its canvas again after every frame it posts (`webgpu_host.js`, `tst_post_frame`); without that the WebGPU display stopped after its first frame.
@@ -621,8 +628,12 @@ It calls exports that never block (atomics and a lock-free key queue only):
 | `pcsx2web_surface_size(w, h, scale)` | the display canvas's backing size and device pixel ratio (WebGPU presents at it) |
 | `pcsx2web_set_crisp(on)` | nearest (1) or bilinear (0) presentation, applied at the next vsync |
 | `pcsx2web_pad_vibration()` | address of two `u32` words, one per pad port: the game's motors as `large << 8 \| small` (0-255 each), updated on every pad poll (`InputManager::SetPadVibrationIntensity`) and zeroed on pause. The page plays them on that player's gamepads (`rumbleFrame()`); `PCSX2Web.stats().rumble` shows them |
+| `pcsx2web_set_wheel(port, type)` | plugs one of PCSX2's emulated Logitech wheels into USB port 0 or 1 (0 Driving Force, 1 Driving Force Pro, 2 Driving Force Pro rev 11.02, 3 GT Force; -1 nothing), applied at the next vsync or boot. The pads stay as they are. The console's USB 1 and USB 2 sockets open the page's menu for it (`wheel.js`) |
+| `pcsx2web_wheel(port, bind, value)` | queues one input of the emulated wheel on USB port 0 or 1 by its bind index (`usb_pad::ControlID`: 0/1 steering left/right, 2 throttle, 3 brake, 4-7 D-pad, 8 onwards buttons) and a value 0 to 1; 1 if queued, 0 if the queue is full |
+| `pcsx2web_ffb_ring()` | address of the force feedback ring: words head, tail, dropped, size, then two words per command (the game's 7 raw bytes, the USB port in the 8th). The page takes the commands up to head, stores tail, and sends them to that port's real Logitech wheel with WebHID, holding back the mode-change, rev-light and exact-range extended commands (`F8 01/05/06/09/0A/10/11/12/81`), and the 200°/900° ones (`F8 02/03`) from wheels without them |
 | `pcsx2web_set_upscale(n)` | the internal resolution (`EmuCore/GS/upscale_multiplier`): 1 (native, the default) or 2 (twice the PS2's lines), applied at the next vsync or boot; other values are ignored. The hardware renderer only (the software renderer ignores it); the GS clamps it to the adapter's largest texture. The page's Graphics menu offers Native and 2× |
 | `pcsx2web_set_tv_shader(n)` | PCSX2's TV shader (`EmuCore/GS/TVShader`: 0 none, 1 scanlines, 2 diagonal, 3 triangular, 4 wave, 5 Lottes CRT, 6 4xRGSS, 7 NxAGSS, and ours: 8 CRT-Geom, 9 CRT-Geom with glow), applied at the next vsync; the WebGPU device only (the 2D path's device has none). The page's CRT picture mode is 8, CRT 2 is 9 |
+| `pcsx2web_set_keep_up(on)` | "Skip pictures": while the emulator is behind real time, VU1 programs take their cycles from the EE, so a game that can drops pictures instead of running slower; at once |
 | `pcsx2web_set_ee_cycle_rate(rate)` | the Underclock (PCSX2's EE cycle rate): 0, or -1 to -3 for the EE at 75, 60 or 50 %, applied at the next vsync or boot; other values are ignored |
 | `pcsx2web_vsync_count()` | vsyncs emulated since the module started |
 | `pcsx2web_audio_start()` | start the sound worklet in `Module.pcsx2webAudioContext` (an AudioContext the page made); it calls `Module.pcsx2webAudioReady(node)` when the node exists, or with `null` if it failed; 0 if started, -1 if a start already ran or there is no context |

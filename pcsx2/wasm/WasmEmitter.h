@@ -83,6 +83,7 @@ namespace WasmJit
 		V128Xor = 0x51,
 		V128Bitselect = 0x52,
 		V128AnyTrue = 0x53,
+		I8x16Popcnt = 0x62,
 		V128Load32Lane = 0x56,
 		V128Store32Lane = 0x5a,
 		I8x16Bitmask = 0x64,
@@ -215,6 +216,12 @@ namespace WasmJit
 			m_body.byte(type);
 			m_depth++;
 		}
+		// A br_if that is rarely taken (also a branch hint).
+		void br_if_unlikely(u32 depth)
+		{
+			m_hints.emplace_back(static_cast<u32>(m_body.data.size()), 0);
+			br_if(depth);
+		}
 		// An if whose condition is rarely true (the branch hinting proposal's metadata.code.branch_hint section):
 		// engines that read it keep the code inside out of the way, with the spills a call there needs.
 		void if_unlikely(u8 type = kVoid)
@@ -271,6 +278,7 @@ namespace WasmJit
 		void drop() { op(0x1a); }
 		void select() { op(0x1b); }
 		void unreachable() { op(0x00); }
+		void nop() { op(0x01); }
 
 		// Variables.
 		void local_get(u32 i) { op(0x20); m_body.uleb(i); }
@@ -321,6 +329,7 @@ namespace WasmJit
 		void i32_shl() { op(0x74); }
 		void i32_shr_s() { op(0x75); }
 		void i32_shr_u() { op(0x76); }
+		void i32_rotr() { op(0x78); }
 		void i32_rotl() { op(0x77); }
 		void i64_add() { op(0x7c); }
 		void i64_sub() { op(0x7d); }
@@ -542,6 +551,13 @@ namespace WasmJit
 			return static_cast<u32>(m_types.size() - 1);
 		}
 
+		// The program's own memory, declared with the size it has now (it never shrinks): with less, the engine takes
+		// every access to a fixed address for one that may trap, and V8 emits such loads twice where it folds them
+		// into the instruction that uses them.
+		void import_program_memory()
+		{
+			import_memory("env", "mem", static_cast<u32>(__builtin_wasm_memory_size(0)), 65536, true);
+		}
 		// Imports must all come before the first add_function().
 		void import_memory(std::string_view mod, std::string_view field, u32 min_pages, u32 max_pages, bool shared)
 		{
@@ -558,6 +574,26 @@ namespace WasmJit
 			b.byte(0x70); // funcref
 			b.byte(0x00); // no maximum: matches a growable table
 			b.uleb(min);
+		}
+		void import_global(std::string_view mod, std::string_view field, ValType type)
+		{
+			ByteBuffer& b = import_header(mod, field);
+			b.byte(0x03);
+			b.byte(static_cast<u8>(type));
+			b.byte(0x00); // immutable
+		}
+		// Puts functions first to first + count - 1 in the table when the module is instantiated, from the index in the
+		// imported global on.
+		void table_segment(u32 global, u32 first, u32 count)
+		{
+			m_elements.uleb(1);
+			m_elements.byte(0x00); // table 0
+			m_elements.byte(0x23);
+			m_elements.uleb(global);
+			m_elements.byte(0x0b);
+			m_elements.uleb(count);
+			for (u32 i = 0; i < count; i++)
+				m_elements.uleb(first + i);
 		}
 		u32 import_function(std::string_view mod, std::string_view field, u32 type)
 		{
@@ -626,6 +662,9 @@ namespace WasmJit
 				s.bytes(m_exports.data.data(), m_exports.data.size());
 				section(m, 7, s);
 			}
+
+			if (!m_elements.data.empty())
+				section(m, 9, m_elements);
 
 			// Branch hints: a custom section, which engines read only before the code section.
 			u32 hinted = 0;
@@ -707,6 +746,7 @@ namespace WasmJit
 		std::vector<std::vector<std::pair<u32, u8>>> m_hints; // per defined function: body offset, value
 		ByteBuffer m_exports;
 		u32 m_num_exports = 0;
+		ByteBuffer m_elements;
 		ByteBuffer m_names; // ascending function indices
 		u32 m_num_names = 0;
 	};

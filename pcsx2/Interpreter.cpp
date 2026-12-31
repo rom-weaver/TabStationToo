@@ -759,6 +759,11 @@ void intJitExecOne()
 	intTestEventsInStraightLineCode();
 }
 
+void intJitExecInstruction()
+{
+	execI();
+}
+
 // A taken branch after its delay slot: doBranch() without the delay slot.
 void intJitBranchEnd(u32 target)
 {
@@ -770,6 +775,8 @@ void intJitBranchEnd(u32 target)
 // The test of BEQ/BNE not taken and of likely branches not taken.
 void intJitBranchTest()
 {
+	if (cpuRegs.cycle >= EEJit::g_sample_at) [[unlikely]]
+		EEJit::Sample();
 	intBranchTest();
 }
 
