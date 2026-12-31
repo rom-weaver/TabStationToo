@@ -85,8 +85,6 @@
 #include <thread>
 #include <vector>
 
-#include <wasm_simd128.h>
-
 using namespace R5900;
 using namespace R5900::Interpreter::OpcodeImpl;
 using namespace vtlb_private;
@@ -7580,16 +7578,6 @@ namespace
 		std::vector<u32> turns; // the hot module: how often each block runs to be optimized (wasmjit_prewarm())
 	};
 
-	// Adds EmitLookup()'s function after the blocks. Only linked exits (Leave()) call it.
-	void AddLookup(WasmJit::Module& m, u32 type_v_i)
-	{
-		if (s_link != LinkMode::Tail)
-			return;
-		const u32 lookup = m.add_function(type_v_i, EmitLookup(type_v_i));
-		if (EEJit::g_stats)
-			m.name_function(lookup, "ee_lookup");
-	}
-
 	// Builds the module of entry, its neighbours in the same page and the warm entries of any page (JitHeat.h). From
 	// memory and the JIT's state (snap null, on the EE thread), or from a snapshot (on the code generation thread).
 	bool BuildGroup(u32 entry, const CodeSnapshot* snap, GroupBuild* out, const HotPlan* plan = nullptr)
@@ -7749,7 +7737,8 @@ namespace
 				f.nop();
 			return f;
 		};
-		m.add_function(t_i_v, pad(EmitBranchEndFunction(t_v_v, t_i_v)));
+		// Loop mode folds offsets and OffsetFolder stops at a nop, so the branch end is padded only when blocks are linked.
+		m.add_function(t_i_v, Linked() ? pad(EmitBranchEndFunction(t_v_v, t_i_v)) : EmitBranchEndFunction(t_v_v, t_i_v));
 		m.add_function(t_v_i, EmitBranchDueFunction());
 		// Nothing calls the rest without linking, and they tail call, which the engine may not run: empty functions keep
 		// their places.
