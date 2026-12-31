@@ -4,7 +4,8 @@
 
 // Tests that no save is lost where a memory card goes wrong (docs/web-port/UI-SPEC.md §14): a linked .ps2 file that
 // cannot be written, one that changed on disk, a page left before the file was written, and a browser that cannot
-// store the card. Also that a disc dropped on the page changes the disc of a running game (§10). Boots a BIOS in
+// store the card; a host page's card (?embed=1) reaches the host page, also while another tab keeps the cards, and
+// leaves the remembered cards as they were. Also that a disc dropped on the page changes the disc of a running game (§10). Boots a BIOS in
 // headless Chrome; the "game" writes the card through the emulator's file system (Module.FS), and the linked file is
 // one in the origin private file system, handed over by a mocked showOpenFilePicker(). No dependencies: Node 22+
 // (global WebSocket), Python 3 (tools/wasm/serve.py) and Chrome. A BIOS comes from you.
@@ -53,7 +54,7 @@ const HELPERS = `
 				return true;
 		return false;
 	};
-	const FS = Module.FS;
+	const FS = window.Module?.FS; // a host page has none
 	const MARK_AT = 4096;
 	const cards = () => PCSX2WebDisc.stats().memcards;
 	const cardIn = (slot) => cards().slots[slot];
@@ -97,7 +98,35 @@ const HELPERS = `
 		[...document.querySelectorAll('#card-menu-1 .card-pick')].find((b) => b.querySelector('.card-pick-name').textContent === name).click();
 		return until(() => cardIn(0) === name);
 	};
+	const remembered = () => new Promise((resolve) => {
+		const open = indexedDB.open('pcsx2-web-cards');
+		open.onsuccess = () => {
+			const get = open.result.transaction('meta').objectStore('meta').getAll();
+			get.onsuccess = () => { open.result.close(); resolve(JSON.stringify(get.result)); };
+		};
+	});
 	const r = {};
+`;
+
+// A host page with the player in a frame and a card of its own (README "Embedding"). The frame takes this page's
+// address parameters.
+const HOST = `${HELPERS}
+	const events = [];
+	addEventListener('message', (e) => events.push(e.data));
+	const card = URL.createObjectURL(new Blob([new Uint8Array(8650752).fill(0xff)]));
+	const frame = document.body.appendChild(document.createElement('iframe'));
+	frame.style.cssText = 'width:640px;height:480px';
+	frame.src = '/index.html' + location.search + '&embed=1&cardname=host&card=' + encodeURIComponent(card);
+	const player = () => frame.contentWindow;
+	await until(() => events.some((e) => e.type === 'tabstationtoo:card-loaded') &&
+		player().document.body.dataset.state === 'running', 60000);
+	const hostSave = (text) => {
+		const fs = player().Module.FS;
+		const stream = fs.open('/memcards/' + fs.readdir('/memcards').find((f) => f.endsWith('.ps2')), 'r+');
+		fs.write(stream, new TextEncoder().encode(text), 0, 4, MARK_AT);
+		fs.close(stream);
+	};
+	const received = (text, ms) => until(() => events.some((e) => e.type === 'tabstationtoo:card-saved' && mark(e.bytes) === text), ms);
 `;
 
 // The linked file and a browser that cannot store. Ends with a save whose file is never written, for PART_2.
@@ -201,6 +230,37 @@ const PART_2 = `(async () => {${HELPERS}
 	return r;
 })()`;
 
+// One tab: it keeps the cards, and has slot 1's card plugged in.
+const EMBED_VISIT = `(async () => {
+	const before = await (async () => {${HELPERS}
+		return remembered();
+	})();${HOST}
+	hostSave('H111');
+	r['a host page gets the save'] = await received('H111');
+	r['a visit for a host page leaves the remembered cards as they were'] = await remembered() === before;
+	return r;
+})()`;
+
+const AFTER_EMBED_VISIT = `(async () => {${HELPERS}
+	await until(() => cards().loaded);
+	r['after a visit for a host page, slot 1 has its card again'] = cardIn(0) === 'linked';
+	return r;
+})()`;
+
+// A second tab, while the first one keeps the cards.
+const SECOND_TAB = `(async () => {${HOST}
+	r['the second tab does not keep the cards'] = player().PCSX2WebDisc.stats().memcards.owner === false;
+	const guarded = () => player().PCSX2WebDisc.stats().memcards.unloadGuard;
+	hostSave('H222');
+	r['a save the host page does not have yet asks before the page is left'] = guarded();
+	r['its host page gets the save'] = await received('H222');
+	r['and then nothing asks'] = !guarded();
+	hostSave('H333');
+	player().dispatchEvent(new Event('pagehide'));
+	r['and at once when the page is left'] = await received('H333', 500);
+	return r;
+})()`;
+
 async function main() {
 	const opts = parseArgs(process.argv.slice(2));
 	const work = mkdtempSync(path.join(tmpdir(), "tabstationtoo-card-"));
@@ -255,29 +315,43 @@ async function main() {
 			try { if ((await fetch(`${origin}/index.html`)).ok) break; } catch { /* not up yet */ }
 			await sleep(100);
 		}
-		const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-		const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-		await send("Runtime.enable", {}, sessionId);
-		const url = `${origin}/index.html?bios=dev-bios/${encodeURIComponent(opts.bios)}&renderer=sw&mute=1`;
+		const openTab = async () => {
+			const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+			const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+			await send("Runtime.enable", {}, sessionId);
+			return sessionId;
+		};
+		const query = `?bios=dev-bios/${encodeURIComponent(opts.bios)}&renderer=sw&mute=1`;
+		const player = `${origin}/index.html${query}`;
+		// Any page of the site will do as the host page; Chrome shows a style sheet as a document.
+		const host = `${origin}/style.css${query}`;
+		const first = await openTab();
 		const results = [];
-		for (const part of [PART_1, PART_2]) {
+		const run = async (sessionId, url, part) => {
 			await send("Page.navigate", { url }, sessionId);
 			const deadline = Date.now() + opts.timeout * 1000;
-			let running = false;
-			while (Date.now() < deadline && !running) {
+			const ready = url === host ? "location.pathname === '/style.css' && document.readyState === 'complete'" :
+				"document.body && document.body.dataset.state === 'running'";
+			let isReady = false;
+			while (Date.now() < deadline && !isReady) {
 				await sleep(500);
 				let state = "";
 				try {
+					isReady = (await send("Runtime.evaluate", { expression: ready, returnByValue: true }, sessionId)).result.value;
 					state = (await send("Runtime.evaluate", { expression: "document.body && document.body.dataset.state", returnByValue: true }, sessionId)).result.value;
 				} catch { /* the page is being replaced */ }
-				running = state === "running";
 				if (state === "failed" || state === "dead" || state === "unsupported") throw new Error(`the page went to ${state}`);
 			}
-			if (!running) throw new Error("the PS2 did not start in time");
+			if (!isReady) throw new Error("the PS2 did not start in time");
 			const r = await send("Runtime.evaluate", { expression: part, awaitPromise: true, returnByValue: true }, sessionId);
 			if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
 			results.push(...Object.entries(r.result.value));
-		}
+		};
+		await run(first, player, PART_1);
+		await run(first, player, PART_2);
+		await run(first, host, EMBED_VISIT);
+		await run(first, player, AFTER_EMBED_VISIT);
+		await run(await openTab(), host, SECOND_TAB);
 		results.push(["no uncaught exceptions", errors.length === 0]);
 		for (const [name, ok] of results) console.log(`  ${ok ? "pass" : "FAIL"}  ${name}`);
 		for (const e of errors) console.log(`  error: ${e}`);

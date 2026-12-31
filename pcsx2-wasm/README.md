@@ -276,7 +276,8 @@ node tools/wasm/pad-test.mjs --bios-dir DIR --bios FILE   # [--root build-wasm/b
 
 `tools/wasm/card-test.mjs` (the same arguments) checks that no save is lost when a memory card's linked file cannot be
 written or changed on disk, when the page goes away before the file was written and when the browser cannot store the
-card, and that a disc dropped on the page changes the disc of a running game.
+card, that a host page gets the saves of its card (also from a second tab) without changing the remembered cards,
+and that a disc dropped on the page changes the disc of a running game.
 
 `tools/wasm/wheel-test.mjs` (the same arguments, and `--shots DIR`) checks the racing wheels on the USB ports with a mocked
 wheel: plugging in, mapping, and which force feedback commands reach it.
@@ -580,11 +581,11 @@ cross-origin isolated too, and the frame needs `allow="autoplay; fullscreen; gam
 | `?embed=1` | Inside a frame only: shows the picture alone, as large as fits the frame (`embed.css`), with the slate's messages over it, and posts card copies to the host page (below) |
 | `?disc=<url>` | As in [Automated runs](#automated-runs); a `blob:` URL that the host page made works too |
 | `?discname=<name>` | The disc's file name, for an address without one (a `blob:` URL), so `.chd`, `.cso`, `.zso` and `.gz` images are recognised by their extension |
-| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site, a `blob:` URL too, plugged into slot 1; the queued boot waits for it. It is kept in the card library, or with `?embed=1` in memory only, for the host page to keep |
+| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site, a `blob:` URL too, plugged into slot 1; the queued boot waits for it. It is kept in the card library, or with `?embed=1` in memory only, for the host page to keep; the card that slot 1 had is plugged in again on the next visit without it |
 | `?cardname=<name>` | The card's name, for an address without a file name |
 
 An embedded page posts to its host page (same origin only) whether the `?card=` card is plugged in, and the whole
-card each time the game has written to it:
+card each time the game has written to it, also while another tab keeps the memory cards:
 
 ```js
 { type: 'tabstationtoo:card-loaded' } // or type: 'tabstationtoo:card-failed'
