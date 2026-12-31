@@ -144,10 +144,16 @@
 			label.style.cssText = 'position:absolute;top:4px;left:4px;z-index:2;padding:0 4px;pointer-events:none;'
 				+ 'font:14px/1.4 monospace;color:#fff;background:rgba(0,0,0,.6)';
 			label.textContent = 'FPS: --';
-			canvas.parentElement.appendChild(label);
+			// EmulatorJS applies a saved FPS setting before it puts the canvas in the page.
+			const place = () => {
+				if (!label.parentElement && canvas.parentElement)
+					canvas.parentElement.appendChild(label);
+			};
+			place();
 			fpsCounter.label = label;
 			let last = M._pcsx2web_perf_written() >>> 0;
 			fpsCounter.timer = setInterval(() => {
+				place();
 				const written = M._pcsx2web_perf_written() >>> 0;
 				const frames = written - last;
 				if (last > 0 && frames >= 0 && frames < PERF_RECORDS)
