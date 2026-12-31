@@ -71,6 +71,7 @@ set(PCSX2_WASM_EXPORTS
 	_pcsx2web_set_crisp
 	_pcsx2web_set_tv_shader
 	_pcsx2web_set_ee_cycle_rate
+	_pcsx2web_set_keep_up
 	_pcsx2web_vsync_count
 	_pcsx2web_test_snapshot
 	_pcsx2web_test_lose_device
@@ -92,6 +93,12 @@ list(APPEND PCSX2_WASM_EXPORTS
 	_pcsx2web_change_disc
 	_pcsx2web_disc_change_result
 	_pcsx2web_pad_vibration
+)
+# The racing wheels on the two USB ports (Main.cpp, "Racing wheels").
+list(APPEND PCSX2_WASM_EXPORTS
+	_pcsx2web_set_wheel
+	_pcsx2web_wheel
+	_pcsx2web_ffb_ring
 )
 # Per-game TFX pipeline lists (Main.cpp, WebGPUHost.h).
 list(APPEND PCSX2_WASM_EXPORTS
@@ -125,7 +132,7 @@ set_property(TARGET pcsx2-wasm APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOU
 target_link_options(pcsx2-wasm PRIVATE
 	"-sENVIRONMENT=web,worker"
 	"-sPROXY_TO_PTHREAD=1"
-	"-sPTHREAD_POOL_SIZE=12"
+	"-sPTHREAD_POOL_SIZE=13"
 	"-sEXIT_RUNTIME=0"
 	"-sSTACK_SIZE=4MB"
 	"-sDEFAULT_PTHREAD_STACK_SIZE=2MB"

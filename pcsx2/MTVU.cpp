@@ -9,6 +9,7 @@
 #ifdef ARCH_WASM
 #include "wasm/VU1JitHooks.h"
 #include "wasm/PerfCounters.h"
+#include <wasm_simd128.h>
 #endif
 
 #include <optional>
@@ -18,6 +19,17 @@ VU_Thread vu1Thread;
 
 #define MTVU_ALWAYS_KICK 0
 #define MTVU_SYNC_MODE 0
+
+#ifdef ARCH_WASM
+// A batch of packets (VU_Thread::Publish()) is shown to the VU thread once it has this many u32's, or, at the EE's next
+// event test, once it is this many EE cycles old (14 us of the PS2's time).
+static constexpr s32 BATCH_SIZE = _16kb / sizeof(s32);
+static constexpr u64 BATCH_CYCLES = 4096;
+
+std::atomic<bool> KeepUp::g_enabled{false};
+bool KeepUp::g_behind = false;
+u32 KeepUp::g_vsyncs = 0;
+#endif
 
 // Rounds up a size in bytes for size in u32's
 static __fi u32 size_u32(u32 x) { return (x + 3) >> 2; }
@@ -123,6 +135,11 @@ void VU_Thread::Reset()
 	m_write_pos = 0;
 	m_ato_read_pos = 0;
 	m_read_pos = 0;
+#ifdef ARCH_WASM
+	m_published_pos = 0;
+	m_seen_read_pos = 0;
+	m_batch = false;
+#endif
 	std::memset(&vif, 0, sizeof(vif));
 	std::memset(&vifRegs, 0, sizeof(vifRegs));
 	for (size_t i = 0; i < 4; ++i)
@@ -226,9 +243,17 @@ __ri void VU_Thread::WaitOnSize(s32 size)
 	std::optional<Threading::ScopedWaitTimer> timer;
 	std::optional<PerfCounters::ScopedTime> waited;
 #endif
+#ifdef ARCH_WASM
+	// The VU thread only frees more space, so an old read position will do while it leaves enough.
+	if (m_seen_read_pos <= m_write_pos || m_seen_read_pos > m_write_pos + size + _4kb)
+		return;
+#endif
 	for (;;)
 	{
 		s32 readPos = GetReadPos();
+#ifdef ARCH_WASM
+		m_seen_read_pos = readPos;
+#endif
 		if (readPos <= m_write_pos)
 			break; // MTVU is reading in back of write_pos
 		// FIXME greg: there is a bug somewhere in the queue pointer
@@ -246,7 +271,11 @@ __ri void VU_Thread::WaitOnSize(s32 size)
 				waited.emplace(PerfCounters::ee_wait_vu_ns);
 			}
 #endif
+#ifdef ARCH_WASM
+			Publish();
+#else
 			KickStart();
+#endif
 			// Locking might trigger a full flush of the ring buffer. Yield
 			// will be more aggressive, and only flush the minimal size.
 			// Performance will be smoother but it will consume extra CPU cycle
@@ -267,10 +296,20 @@ void VU_Thread::ReserveSpace(s32 size)
 	if (m_write_pos + size > (buffer_size - 1))
 	{
 		WaitOnSize(1); // Size of MTVU_NULL_PACKET
+#ifdef ARCH_WASM
+		// Read position 0 would mean an empty ring once the write position is 0 too: wait until the VU thread has left it.
+		// The packet below is shown to it together with that write position, or it would go on from 0 to the old one.
+		Publish();
+		while ((m_seen_read_pos = GetReadPos()) == 0)
+			std::this_thread::yield();
+#endif
 		Write(MTVU_NULL_PACKET);
 		// Reset local write pointer/position
 		m_write_pos = 0;
 		CommitWritePos();
+#ifdef ARCH_WASM
+		Publish();
+#endif
 	}
 
 	WaitOnSize(size);
@@ -297,7 +336,11 @@ __fi u32* VU_Thread::GetWritePtr()
 
 __fi void VU_Thread::CommitWritePos()
 {
+#ifdef ARCH_WASM
+	StartBatch(); // m_ato_write_pos: Publish()
+#else
 	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
+#endif
 
 	if (MTVU_ALWAYS_KICK)
 		KickStart();
@@ -377,11 +420,19 @@ void VU_Thread::Get_MTVUChanges()
 	// events at the same point of its own execution, so whole runs repeat exactly.
 	if (VU1JitHooks::mtvu_sync) [[unlikely]]
 		WaitVU();
+	else if (m_batch && cpuRegs.cycle - m_batch_cycle >= BATCH_CYCLES)
+		Publish();
 #endif
 	// Note: Atomic communication is with Gif_Unit.cpp Gif_HandlerAD_MTVU
 	u32 interrupts = mtvuInterrupts.load(std::memory_order_relaxed);
 	if (!interrupts)
 		return;
+#ifdef ARCH_WASM
+	// Every program ends with an E bit, which only clears bits that are clear already here. Left set, the flag costs
+	// neither thread a write to the other's cache line (WasmVU1 sets it only when it is not set).
+	if (interrupts == InterruptFlagVUEBit && (!INSTANT_VU1 || !(VU0.VI[REG_VPU_STAT].UL & 0xFF00)))
+		return;
+#endif
 
 	if (interrupts & InterruptFlagSignal)
 	{
@@ -452,11 +503,46 @@ void VU_Thread::Get_MTVUChanges()
 
 void VU_Thread::KickStart()
 {
+#ifdef ARCH_WASM
+	if (m_write_pos - m_published_pos >= BATCH_SIZE)
+		Publish();
+#else
 	semaEvent.NotifyOfWork();
+#endif
 }
+
+#ifdef ARCH_WASM
+void VU_Thread::StartBatch()
+{
+	if (m_batch)
+		return;
+	m_batch = true;
+	m_batch_cycle = cpuRegs.cycle;
+}
+
+void VU_Thread::Publish()
+{
+	if (!m_batch)
+		return;
+	m_batch = false;
+	const bool work = m_write_pos != m_published_pos;
+	m_published_pos = m_write_pos;
+	// MTGS first: a VU thread that is out of room for GS packets waits in WaitGS() until MTGS takes one, which wakes
+	// MTGS only once.
+	MTGS::Publish();
+	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
+	gifUnit.path1Idle = false;
+	if (work)
+		semaEvent.NotifyOfWork();
+}
+#endif
 
 bool VU_Thread::IsDone()
 {
+#ifdef ARCH_WASM
+	if (m_batch)
+		return false;
+#endif
 	return GetReadPos() == GetWritePos();
 }
 
@@ -466,6 +552,9 @@ void VU_Thread::WaitVU()
 #ifdef __EMSCRIPTEN__
 	PerfCounters::ScopedTime waited(PerfCounters::ee_wait_vu_ns);
 #endif
+#ifdef ARCH_WASM
+	Publish();
+#endif
 	semaEvent.WaitForEmpty();
 }
 
@@ -474,18 +563,39 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	MTVU_LOG("MTVU - ExecuteVU!");
 	Get_MTVUChanges(); // Clear any pending interrupts
 	ReserveSpace(5);
+#ifdef ARCH_WASM
+	// Not word by word through m_write_pos, in memory.
+	u32* const dst = GetWritePtr();
+	dst[0] = MTVU_VU_EXECUTE;
+	dst[1] = vu_addr;
+	dst[2] = vif_top;
+	dst[3] = vif_itop;
+	dst[4] = fbrst;
+	m_write_pos += 5;
+#else
 	Write(MTVU_VU_EXECUTE);
 	Write(vu_addr);
 	Write(vif_top);
 	Write(vif_itop);
 	Write(fbrst);
+#endif
 	CommitWritePos();
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);
 	KickStart();
+#ifdef ARCH_WASM
+	const u32 cycle_skip = std::max<u32>(EmuConfig.Speedhacks.EECycleSkip, KeepUp::g_behind);
+	if (INSTANT_VU1 && !cycle_skip) // nothing needs the VU thread's cycles, in its cache line
+	{
+		Get_MTVUChanges();
+		return;
+	}
+#else
+	const u32 cycle_skip = EmuConfig.Speedhacks.EECycleSkip;
+#endif
 	u32 cycles = std::max(Get_vuCycles(), 4u);
 	u32 skip_cycles = std::min(cycles, 3000u);
-	cpuRegs.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
-	VU0.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
+	cpuRegs.cycle += skip_cycles * cycle_skip;
+	VU0.cycle += skip_cycles * cycle_skip;
 	Get_MTVUChanges();
 
 	if (!INSTANT_VU1)
@@ -500,11 +610,51 @@ void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* dat
 	MTVU_LOG("MTVU - VifUnpack!");
 	u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
 	ReserveSpace(1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size));
+#ifdef ARCH_WASM
+	// In one go, not word by word through m_write_pos, in memory.
+	u32* dst = GetWritePtr();
+	const u32* const start = dst;
+	*dst++ = MTVU_VIF_UNPACK;
+	memcpy(dst, &_vif.tag, vif_copy_size);
+	dst += size_u32(vif_copy_size);
+	VIFregistersMTVU* const regs = reinterpret_cast<VIFregistersMTVU*>(dst);
+	regs->cycle = _vifRegs.cycle;
+	regs->mode = _vifRegs.mode;
+	regs->num = _vifRegs.num;
+	regs->mask = _vifRegs.mask;
+	regs->top = _vifRegs.top;
+	regs->itop = _vifRegs.itop;
+	dst += size_u32(sizeof(VIFregistersMTVU));
+	*dst++ = size;
+	// Inline: most are a few hundred bytes, and memory.copy is a call out of wasm.
+	const u32 words = size_u32(size);
+	if (size <= 1024)
+	{
+		u32 i = 0;
+		for (; i + 16 <= words; i += 16)
+		{
+			const v128_t a = wasm_v128_load(data + i * 4), b = wasm_v128_load(data + i * 4 + 16);
+			const v128_t c = wasm_v128_load(data + i * 4 + 32), d = wasm_v128_load(data + i * 4 + 48);
+			wasm_v128_store(&dst[i], a);
+			wasm_v128_store(&dst[i + 4], b);
+			wasm_v128_store(&dst[i + 8], c);
+			wasm_v128_store(&dst[i + 12], d);
+		}
+		for (; i + 4 <= words; i += 4)
+			wasm_v128_store(&dst[i], wasm_v128_load(data + i * 4));
+		for (; i < words; i++)
+			std::memcpy(&dst[i], data + i * 4, 4);
+	}
+	else
+		memcpy(dst, data, size);
+	m_write_pos += static_cast<s32>(dst - start) + words;
+#else
 	Write(MTVU_VIF_UNPACK);
 	Write(&_vif.tag, vif_copy_size);
 	WriteRegs(&_vifRegs);
 	Write(size);
 	Write(data, size);
+#endif
 	CommitWritePos();
 	KickStart();
 }

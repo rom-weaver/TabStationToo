@@ -2080,6 +2080,7 @@
 		blocked: 'Stop the PS2 first to change the disc.',
 		blockedAny: 'Stop the PS2 first to change the disc or BIOS.',
 		drop: 'Drop to use this disc or BIOS.',
+		dropSwap: 'Drop to change the disc.',
 		notDisc: 'That file isn’t a disc image TabStationToo can read. Use an .iso, .bin, .img, .chd or .cso of a PS2 disc.',
 		compressed: 'Block dumps (.dump) aren’t supported. Use an .iso, .chd or .cso.',
 		unreadable: 'Couldn’t read the disc file. It may have been moved, changed or deleted; choose it again.',
@@ -3356,7 +3357,7 @@
 				document.body.append(a);
 				a.click();
 				a.remove();
-				setTimeout(() => URL.revokeObjectURL(url), 1000);
+				setTimeout(() => URL.revokeObjectURL(url), 60000);
 				pageLog(`State saved (${bytes.length.toLocaleString('en-US')} bytes) and downloaded as ${a.download}.`);
 				announce('State saved');
 			} else if (ok) {
@@ -4110,6 +4111,7 @@
 	const CARD_META_KEY = 'slots';
 	const CARD_WRITE_DOT_MS = 600;
 	const CARD_ACK_POLL_MS = 30;
+	const CARD_DISK_WAIT_MS = 5000;
 	// Earlier versions kept slot 1's card in Emscripten's IDBFS: database '/memcards', store 'FILE_DATA', keyed
 	// by path. It becomes "Memory card 1" once, then that database is deleted.
 	const OLD_CARD_IDB = { name: '/memcards', store: 'FILE_DATA', key: '/memcards/Mcd001.ps2' };
@@ -4150,6 +4152,7 @@
 		inOtherSlot: (n) => `That card is in Card ${n}.`,
 		unplugFirst: (n) => `Unplug it from Card ${n} first.`,
 		writeFailed: (file, name) => `Couldn’t write ${file}. ${name} goes on in this browser.`,
+		diskChanged: (file, kept) => `${file} changed on disk. The saves it didn’t have are kept as ${kept}.`,
 		otherTab: 'TabStationToo is open in another tab.',
 		noCard: 'No memory card in. Games won’t be able to save. ',
 		insert: 'Insert a card',
@@ -4171,6 +4174,7 @@
 		ready: null, loaded: false, list: new Map(), slots: [null, null], last: [null, null],
 		boot: [null, null], fsReady: false, pending: [null, null], reqSeq: 0, statusPtr: 0,
 		writeDot: [0, 0], dotTimer: [0, 0], busyOp: [false, false], persistAsked: false,
+		keptRetryAt: 0, keptBusy: false,
 	};
 
 	const cardFile = (id) => `${id}.ps2`;
@@ -4252,7 +4256,13 @@
 				db.createObjectStore('bytes');
 				db.createObjectStore('meta');
 			};
-			req.onsuccess = () => resolve(req.result);
+			req.onsuccess = () => {
+				// The browser can close it by itself (a disk error, site data cleared): the next use opens it again.
+				req.result.onclose = () => {
+					cardDb = null;
+				};
+				resolve(req.result);
+			};
 			req.onerror = () => reject(req.error);
 			req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
 		});
@@ -4276,14 +4286,16 @@
 				return;
 			}
 			tx.oncomplete = () => resolve(result instanceof IDBRequest ? result.result : result);
-			tx.onerror = () => reject(tx.error);
+			tx.onerror = (e) => reject(tx.error || e.target.error); // tx.error is only set once it aborts
 			tx.onabort = () => reject(tx.error || new Error('The IndexedDB transaction was aborted'));
 		});
 	}
 
+	// A linked card's diskBehind: the browser's copy has saves its file does not have yet. diskAt: the file's
+	// lastModified when the page last read or wrote it, which tells whether something else changed it since.
 	function cardRecordForDb(c) {
 		return { id: c.id, name: c.name, created: c.created, used: c.used || 0, handle: c.handle || null,
-			file: c.file || null, unlinked: !!c.unlinked };
+			file: c.file || null, unlinked: !!c.unlinked, diskBehind: !!c.diskBehind, diskAt: c.diskAt || 0 };
 	}
 
 	function saveCardMeta() {
@@ -4295,7 +4307,7 @@
 	}
 
 	function saveCardRecord(c) {
-		if (!memcards.owner || !memcards.persistent || c.host)
+		if (!memcards.owner || !memcards.persistent || c.host || cards.list.get(c.id) !== c) // host's, or removed from the list meanwhile
 			return Promise.resolve();
 		return cardTx('cards', 'readwrite', (tx) => tx.objectStore('cards').put(cardRecordForDb(c)))
 			.catch((err) => pageLog(`Could not save the card ${c.name}: ${errorText(err)}`, 'warn'));
@@ -4317,8 +4329,10 @@
 
 	async function readCardBytes(id) {
 		const c = cards.list.get(id);
+		if (c && c.visitBytes)
+			return c.visitBytes; // no IndexedDB, or it could not take this copy yet (storeBrowserCopy)
 		if (!memcards.persistent || (c && c.host))
-			return c && c.visitBytes ? c.visitBytes : null;
+			return null;
 		const bytes = await cardTx('bytes', 'readonly', (tx) => tx.objectStore('bytes').get(id));
 		if (!bytes)
 			return null;
@@ -4496,12 +4510,7 @@
 					if (typeof c.handle.queryPermission !== 'function' ||
 						(await c.handle.queryPermission({ mode: 'readwrite' })) !== 'granted')
 						return null;
-					const bytes = await readLinkedFile(c);
-					if (bytes) {
-						storeBrowserCopy(c, bytes);
-						return bytes;
-					}
-					return null;
+					return await loadLinkedCard(c);
 				}
 			}
 			return await readCardBytes(c.id);
@@ -4511,20 +4520,65 @@
 		}
 	}
 
-	// A linked card's file: its bytes, or null (logged) when it is not a card or cannot be read.
-	async function readLinkedFile(c) {
+	// A linked card's bytes: the file's (the disk wins, UI-SPEC.md §14), except that saves the file never got (a
+	// write that failed, a page that went away first) are not lost to it: when nothing else changed the file since,
+	// the browser's copy goes on and is written to the file; when something did, that copy becomes a card of its own.
+	// Null (logged) when the file is not a card.
+	async function loadLinkedCard(c) {
+		if (c.diskBusy) // the last save is still on its way to the file; past the wait, the file counts as behind
+			await Promise.race([c.diskDone, new Promise((resolve) => setTimeout(resolve, CARD_DISK_WAIT_MS))]);
 		const file = await c.handle.getFile();
 		if (file.size !== CARD_BYTES) {
 			pageLog(`${file.name} is ${formatSize(file.size)}, not an 8 MB memory card.`, 'warn');
 			return null;
 		}
-		return new Uint8Array(await file.arrayBuffer());
+		const bytes = new Uint8Array(await file.arrayBuffer());
+		if (c.diskBehind || c.unlinked) {
+			const kept = await readCardBytes(c.id);
+			if (kept && !sameBytes(kept, bytes)) {
+				if (file.lastModified === c.diskAt) {
+					pageLog(`${c.file} does not have the last saves of ${c.name}: writing them now.`);
+					c.unlinked = false;
+					writeLinked(c, kept);
+					return kept;
+				}
+				const other = { id: newCardId(), name: freeCardName(c.name), created: Date.now(), used: c.used || 0, handle: null, file: null };
+				await addCardToLibrary(other, kept); // throws when there is no room: then nothing is replaced
+				pageLog(`${c.file} changed on disk; the saves it did not have are kept as “${other.name}”.`, 'warn');
+				subtitle(CARD_COPY.diskChanged(c.file, other.name), HINT_MS);
+			}
+		}
+		c.unlinked = false;
+		c.diskBehind = false;
+		c.diskAt = file.lastModified;
+		c.visitBytes = null;
+		storeBrowserCopy(c, bytes);
+		return bytes;
 	}
 
+	function sameBytes(a, b) {
+		if (a.length !== b.length)
+			return false;
+		for (let i = 0; i < a.length; i++) {
+			if (a[i] !== b[i])
+				return false;
+		}
+		return true;
+	}
+
+	// The browser's copy of a card, with its record (diskBehind goes with the bytes it is about). A copy that cannot
+	// be stored is kept in memory while the card is out of its slot, and tried again (retryKeptCards).
 	function storeBrowserCopy(c, bytes) {
 		if (!memcards.owner || !memcards.persistent || c.host)
 			return Promise.resolve(true);
-		return cardTx('bytes', 'readwrite', (tx) => tx.objectStore('bytes').put(bytes, c.id)).then(() => true, (err) => {
+		return cardTx(['cards', 'bytes'], 'readwrite', (tx) => {
+			tx.objectStore('bytes').put(bytes, c.id);
+			tx.objectStore('cards').put(cardRecordForDb(c));
+		}).then(() => {
+			if (c.visitBytes === bytes)
+				c.visitBytes = null;
+			return true;
+		}, (err) => {
 			pageLog(`Could not keep a copy of ${c.name} in this browser: ${errorText(err)}`, 'warn');
 			return false;
 		});
@@ -4709,24 +4763,25 @@
 		let bytes = null;
 		try {
 			if (c.handle && memcards.owner) {
-				const perm = typeof c.handle.requestPermission === 'function' ?
-					await c.handle.requestPermission({ mode: 'readwrite' }) : 'granted';
-				if (perm !== 'granted')
-					return CARD_COPY.denied(c.file || c.name);
-				bytes = await readLinkedFile(c);
-				if (!bytes)
-					return CARD_COPY.notCard;
-				if (c.unlinked) {
-					c.unlinked = false;
-					saveCardRecord(c);
+				try {
+					const perm = typeof c.handle.requestPermission === 'function' ?
+						await c.handle.requestPermission({ mode: 'readwrite' }) : 'granted';
+					if (perm !== 'granted' && !c.unlinked)
+						return CARD_COPY.denied(c.file || c.name);
+					bytes = perm === 'granted' ? await loadLinkedCard(c) : null;
+					if (!bytes && !c.unlinked)
+						return CARD_COPY.notCard;
+				} catch (err) {
+					if (!c.unlinked || isQuotaError(err))
+						throw err;
+					pageLog(`Could not read ${c.file}: ${errorText(err)}`, 'warn');
 				}
-				storeBrowserCopy(c, bytes);
-			} else {
-				bytes = await readCardBytes(id);
 			}
+			if (!bytes) // a card of this browser, or one whose file is gone: it goes on from the browser's copy
+				bytes = await readCardBytes(id);
 		} catch (err) {
 			pageLog(`Could not load the card ${c.name}: ${errorText(err)}`, 'warn');
-			return c.handle ? CARD_COPY.unreadable : CARD_COPY.saveFailed;
+			return isQuotaError(err) ? CARD_COPY.noRoom : c.handle ? CARD_COPY.unreadable : CARD_COPY.saveFailed;
 		}
 		if (!bytes)
 			return CARD_COPY.unreadable;
@@ -4739,6 +4794,11 @@
 		saveCardMeta();
 		if (cards.fsReady) {
 			writeCardFile(id, bytes);
+			if (c.visitBytes && memcards.persistent && !c.host) {
+				// The browser does not have these saves yet: they are copied like a game's.
+				c.visitBytes = null;
+				onMemcardWrite(cardPath(id));
+			}
 			coreSetCard(slot, cardFile(id));
 		} else {
 			cards.boot[slot] = bytes; // the runtime's file system takes it before main()
@@ -4779,8 +4839,12 @@
 		if (bytes && c && memcards.owner && memcards.persistent) {
 			const path = cardPath(id);
 			if (memcards.dirty.has(path) || memcards.writes !== memcards.savedWrites) {
-				if (!(await storeBrowserCopy(c, bytes)))
+				c.diskBehind = !!c.handle;
+				if (!(await storeBrowserCopy(c, bytes))) {
+					c.visitBytes = bytes; // its file goes below: these are the only copy of the saves
+					cards.keptRetryAt = performance.now() + MEMCARD_RETRY_MS[0];
 					subtitle(DISC_COPY.memcardFailed);
+				}
 				writeLinked(c, bytes);
 			}
 		}
@@ -4815,17 +4879,33 @@
 		return memcards.writes !== memcards.savedWrites || memcards.dirty.size > 0;
 	}
 
+	// Unplugged cards whose last copy the browser could not store (unplugCard): tried again while the page is open.
+	const keptCard = () => [...cards.list.values()].find((c) => c.visitBytes && !c.host && slotOf(c.id) < 0);
+
+	async function retryKeptCards(t) {
+		const c = keptCard();
+		if (!c || cards.keptBusy || t < cards.keptRetryAt)
+			return;
+		cards.keptBusy = true;
+		const ok = await storeBrowserCopy(c, c.visitBytes);
+		cards.keptBusy = false;
+		cards.keptRetryAt = ok ? 0 : performance.now() + MEMCARD_RETRY_MS[MEMCARD_RETRY_MS.length - 1];
+		if (ok)
+			pageLog(`Saved in this browser: ${c.name}.`);
+	}
+
 	function checkMemoryCards(now) {
 		checkPendingUnplugs();
 		if (!memcards.persistent || !memcards.owner)
 			return;
 		const t = performance.now();
+		retryKeptCards(t);
 		if (memcards.gaveUp) {
 			setMemcardGuard(memcards.syncing);
 			return;
 		}
 		const unsaved = memcardsUnsaved();
-		setMemcardGuard(unsaved || memcards.syncing);
+		setMemcardGuard(unsaved || memcards.syncing || !!keptCard());
 		if (unsaved && t >= memcards.retryAt && (now || t - memcards.changedAt >= MEMCARD_QUIET_MS))
 			persistMemoryCards();
 	}
@@ -4841,7 +4921,7 @@
 			return;
 		}
 		if (!memcardsUnsaved()) {
-			setMemcardGuard(false);
+			setMemcardGuard(!!keptCard());
 			return;
 		}
 		// Writes from now on go to the next copy (they may also reach this one).
@@ -4859,10 +4939,14 @@
 		}
 		memcards.syncing = true;
 		setMemcardGuard(true);
-		cardTx('bytes', 'readwrite', (tx) => {
+		for (const { c } of copies)
+			c.diskBehind = !!c.handle; // until writeLinked() has written the file
+		cardTx(['cards', 'bytes'], 'readwrite', (tx) => {
 			for (const { c, bytes } of copies) {
-				if (!c.host)
-					tx.objectStore('bytes').put(bytes, c.id);
+				if (c.host)
+					continue;
+				tx.objectStore('bytes').put(bytes, c.id);
+				tx.objectStore('cards').put(cardRecordForDb(c));
 			}
 		}).then(() => null, (err) => err || new Error('IndexedDB failed')).then((err) => {
 			memcards.syncing = false;
@@ -4870,6 +4954,8 @@
 				for (const path of dirty)
 					memcards.dirty.add(path);
 				memcardCopyFailed(err, !leaving);
+				for (const { c, bytes } of copies)
+					writeLinked(c, bytes); // a linked card's file can still take what the browser cannot
 			} else {
 				memcards.savedWrites = writes;
 				memcards.failures = 0;
@@ -4931,7 +5017,7 @@
 		if (c.diskBusy)
 			return;
 		c.diskBusy = true;
-		(async () => {
+		c.diskDone = (async () => {
 			while (c.diskNext) {
 				const next = c.diskNext;
 				c.diskNext = null;
@@ -4942,6 +5028,11 @@
 					const w = await c.handle.createWritable();
 					await w.write(next);
 					await w.close();
+					c.diskAt = (await c.handle.getFile()).lastModified;
+					if (!c.diskNext) {
+						c.diskBehind = false;
+						saveCardRecord(c);
+					}
 				} catch (err) {
 					pageLog(`Could not write ${c.file}: ${errorText(err)}`, 'warn');
 					c.unlinked = true;
@@ -5057,7 +5148,7 @@
 				return CARD_COPY.denied(handle.name);
 		}
 		const c = { id: newCardId(), name: freeCardName(file.name.replace(/\.ps2$/i, '')), created: Date.now(), used: Date.now(),
-			handle, file: handle ? handle.name : null };
+			handle, file: handle ? handle.name : null, diskAt: file.lastModified };
 		try {
 			await addCardToLibrary(c, bytes);
 		} catch (err) {
@@ -5716,11 +5807,13 @@
 		window.addEventListener('pagehide', () => {
 			persistMemoryCards(true);
 			pipeSave();
+			codeSave();
 		});
 		document.addEventListener('visibilitychange', () => {
 			if (document.visibilityState === 'hidden') {
 				persistMemoryCards(true);
 				pipeSave();
+				codeSave();
 			}
 		});
 	}
@@ -8908,6 +9001,9 @@
 	// processor runs fewer instructions per frame, which lightens heavy scenes; some games then run in slow motion or
 	// glitch, so it is off unless chosen.
 	const PREF_EE_RATE = 'pcsx2web.eeRate.';
+	// "Skip pictures" (KeepUp in pcsx2/MTVU.h), per game too: while the emulator is behind real time the EE waits for
+	// VU1, so a game that drops pictures when it is out of time drops some instead of running in slow motion.
+	const PREF_EE_BEHIND = 'pcsx2web.eeBehind.';
 	const EE_RATE_NAMES = { 0: 'off', '-1': 'light', '-2': 'medium', '-3': 'strong' };
 	const eeEls = {
 		btn: $('btn-ee'),
@@ -8915,8 +9011,9 @@
 		game: $('ee-game'),
 		reason: $('ee-reason'),
 		radios: [...document.querySelectorAll('input[name="ee-rate"]')],
+		behind: [...document.querySelectorAll('input[name="ee-behind"]')],
 	};
-	const ee = { serial: '', rate: 0 };
+	const ee = { serial: '', rate: 0, skip: false };
 
 	function eeMenuOpen() {
 		try {
@@ -8931,7 +9028,9 @@
 		const width = Math.min(320, window.innerWidth - 32);
 		const right = Math.max(16, Math.min(window.innerWidth - r.right, window.innerWidth - width - 16));
 		eeEls.menu.style.right = `${Math.round(right)}px`;
-		eeEls.menu.style.bottom = `${Math.round(Math.max(8, window.innerHeight - r.top + 8))}px`;
+		// Above the button, but not past the window's top edge (its height is known once it is open).
+		const above = Math.min(window.innerHeight - r.top + 8, window.innerHeight - eeEls.menu.offsetHeight - 8);
+		eeEls.menu.style.bottom = `${Math.round(Math.max(8, above))}px`;
 	}
 
 	function eeStoredRate(serial) {
@@ -8946,10 +9045,18 @@
 			M._pcsx2web_set_ee_cycle_rate(rate);
 	}
 
+	function eeApplyBehind(skip) {
+		ee.skip = skip;
+		const M = window.Module;
+		if (M && typeof M._pcsx2web_set_keep_up === 'function')
+			M._pcsx2web_set_keep_up(skip ? 1 : 0);
+	}
+
 	// bootRequest(): every boot starts at full speed, until the game is known.
 	function eeBoot() {
 		ee.serial = '';
 		eeApply(0);
+		eeApplyBehind(false);
 		renderEe();
 	}
 
@@ -8958,6 +9065,9 @@
 		ee.serial = serial || '';
 		const rate = ee.serial ? eeStoredRate(ee.serial) : 0;
 		eeApply(rate);
+		eeApplyBehind(!!ee.serial && readPref(PREF_EE_BEHIND + ee.serial) === '1');
+		if (ee.skip)
+			pageLog(`${ee.serial} skips pictures when this computer falls behind.`);
 		if (rate)
 			pageLog(`Underclock for ${ee.serial}: ${EE_RATE_NAMES[rate]} (EE cycle rate ${rate}).`);
 		renderEe();
@@ -8970,11 +9080,15 @@
 			r.checked = Number(r.value) === (known ? ee.rate : 0);
 			r.disabled = !known;
 		}
+		for (const r of eeEls.behind) {
+			r.checked = (r.value === '1') === (known && ee.skip);
+			r.disabled = !known;
+		}
 		eeEls.game.textContent = known ? (disc.runTitle || ee.serial) : running ? 'Not a game with a serial' : 'No game running';
 		eeEls.reason.textContent = known ? 'Remembered for this game. Some games run in slow motion or glitch underclocked.' :
 			'Start a game to choose. Each game keeps its own choice.';
-		eeEls.btn.setAttribute('aria-label', `Underclock, ${EE_RATE_NAMES[known ? ee.rate : 0]}`);
-		eeEls.btn.classList.toggle('on', known && ee.rate !== 0);
+		eeEls.btn.setAttribute('aria-label', `Underclock, ${EE_RATE_NAMES[known ? ee.rate : 0]}${known && ee.skip ? ', skips pictures' : ''}`);
+		eeEls.btn.classList.toggle('on', known && (ee.rate !== 0 || ee.skip));
 		const tip = eeEls.btn.querySelector('.tip');
 		if (tip)
 			tip.textContent = known && ee.rate ? `Underclock: ${EE_RATE_NAMES[ee.rate]}` : 'Underclock';
@@ -8992,6 +9106,17 @@
 				renderEe();
 			});
 		}
+		for (const r of eeEls.behind) {
+			r.addEventListener('change', () => {
+				if (!r.checked || !ee.serial)
+					return;
+				const skip = r.value === '1';
+				writePref(PREF_EE_BEHIND + ee.serial, skip ? '1' : '0');
+				eeApplyBehind(skip);
+				pageLog(skip ? `${ee.serial} skips pictures when this computer falls behind.` : `${ee.serial} slows down when this computer falls behind.`);
+				renderEe();
+			});
+		}
 		eeEls.menu.addEventListener('beforetoggle', (e) => {
 			if (e.newState === 'open') {
 				renderEe();
@@ -9002,6 +9127,7 @@
 			const open = e.newState === 'open';
 			eeEls.btn.setAttribute('aria-expanded', open ? 'true' : 'false');
 			if (open) {
+				placeEeMenu();
 				const first = eeEls.radios.find((x) => x.checked && !x.disabled) || eeEls.radios.find((x) => !x.disabled);
 				(first || eeEls.menu).focus({ preventScroll: true });
 			} else {
@@ -9115,7 +9241,12 @@
 					const store = req.result.createObjectStore(STATES_STORE, { keyPath: 'id' });
 					store.createIndex('key', 'key');
 				};
-				req.onsuccess = () => resolve(req.result);
+				req.onsuccess = () => {
+					req.result.onclose = () => { // closed by the browser: the next use opens it again
+						savestates.db = null;
+					};
+					resolve(req.result);
+				};
 				req.onerror = () => reject(req.error);
 			});
 			savestates.db.catch(() => {
@@ -9130,9 +9261,9 @@
 		return new Promise((resolve, reject) => {
 			const tx = db.transaction(STATES_STORE, mode);
 			let result;
-			Promise.resolve(fn(tx.objectStore(STATES_STORE))).then((r) => (result = r));
+			Promise.resolve(fn(tx.objectStore(STATES_STORE))).then((r) => (result = r), reject);
 			tx.oncomplete = () => resolve(result);
-			tx.onerror = () => reject(tx.error);
+			tx.onerror = (e) => reject(tx.error || e.target.error); // tx.error is only set once it aborts
 			tx.onabort = () => reject(tx.error || new Error('aborted'));
 		});
 	}
@@ -9292,16 +9423,21 @@
 		const thumb = grabStateThumb();
 		const path = `${STATE_DIR}/player.p2s`;
 		const FS = window.Module.FS;
-		if (!FS.analyzePath(STATE_DIR).exists)
-			FS.mkdir(STATE_DIR);
-		const ok = await runStateOp(true, path);
+		let bytes = null;
+		try {
+			if (!FS.analyzePath(STATE_DIR).exists)
+				FS.mkdir(STATE_DIR);
+			if (await runStateOp(true, path))
+				bytes = FS.readFile(path);
+		} catch (err) {
+			pageLog(`Saving the state failed: ${errorText(err)}`, 'warn'); // no memory for the copy, say
+		}
+		unlinkStateFile(path);
 		let problem = '';
-		if (!ok) {
+		if (!bytes) {
 			pageLog('Saving the state failed (see the log above).', 'warn');
 			problem = STATE_COPY.saveFailed;
 		} else {
-			const bytes = FS.readFile(path);
-			unlinkStateFile(path);
 			const rec = { id: newStateId(), key, title: key === STATE_BIOS_KEY ? '' : (disc.runTitle || ''), at: Date.now(),
 				size: bytes.length, thumb: await thumb, bytes: new Blob([bytes], { type: 'application/octet-stream' }) };
 			try {
@@ -9312,7 +9448,7 @@
 				subtitle(STATE_COPY.saved);
 			} catch (err) {
 				pageLog(`Could not keep the state: ${errorText(err)}`, 'warn');
-				problem = err && err.name === 'QuotaExceededError' ? STATE_COPY.noRoom : STATE_COPY.saveFailed;
+				problem = isQuotaError(err) ? STATE_COPY.noRoom : STATE_COPY.saveFailed;
 			}
 		}
 		savestates.thumbWait = null;
@@ -9331,9 +9467,13 @@
 		savestates.busy = id;
 		stateError('');
 		renderStates();
-		const path = writeStateFile('player-load.p2s', bytes);
-		const ok = await runStateOp(false, path);
-		unlinkStateFile(path);
+		let ok = false;
+		try {
+			ok = await runStateOp(false, writeStateFile('player-load.p2s', bytes));
+		} catch (err) {
+			pageLog(`Loading the state failed: ${errorText(err)}`, 'warn');
+		}
+		unlinkStateFile(`${STATE_DIR}/player-load.p2s`);
 		savestates.busy = null;
 		renderStates();
 		stateRender();
@@ -9437,7 +9577,7 @@
 		document.body.append(a);
 		a.click();
 		a.remove();
-		setTimeout(() => URL.revokeObjectURL(url), 1000);
+		setTimeout(() => URL.revokeObjectURL(url), 60000); // the browser may still ask where to save it
 		pageLog(`State saved to disk as ${name}.`);
 	}
 
@@ -10576,7 +10716,7 @@
 		const bootPrimary = (label, iconName) => ({ label, icon: iconName, cap: true, action: boot });
 		if (page.drag && (state !== 'dead' && state !== 'unsupported')) {
 			m.key = 'drop-' + page.drag;
-			m.title = [page.drag === 'ok' ? (page.bios ? DISC_COPY.drop : COPY.drop) : (page.bios ? DISC_COPY.blockedAny : COPY.dropBlocked)];
+			m.title = [page.drag === 'ok' ? (swapping() ? DISC_COPY.dropSwap : page.bios ? DISC_COPY.drop : COPY.drop) : (page.bios ? DISC_COPY.blockedAny : COPY.dropBlocked)];
 			m.error = '';
 			return m;
 		}
@@ -11195,13 +11335,13 @@
 				dragFocus = document.activeElement;
 			dragDepth++;
 			if (dragAllowed())
-				setDrag(canChangeBios() ? 'ok' : 'blocked');
+				setDrag(canChangeDisc() ? 'ok' : 'blocked');
 		});
 		window.addEventListener('dragover', (e) => {
 			if (!hasFiles(e))
 				return;
 			e.preventDefault();
-			e.dataTransfer.dropEffect = dragAllowed() && canChangeBios() ? 'copy' : 'none';
+			e.dataTransfer.dropEffect = dragAllowed() && canChangeDisc() ? 'copy' : 'none';
 		});
 		window.addEventListener('dragleave', (e) => {
 			if (!hasFiles(e))
@@ -11215,7 +11355,7 @@
 				return;
 			e.preventDefault();
 			dragDepth = 0;
-			const ok = dragAllowed() && canChangeBios();
+			const ok = dragAllowed() && canChangeDisc(); // while a game runs, a disc is swapped in (swapDisc)
 			endDrag();
 			if (ok)
 				acceptDrop(e.dataTransfer);

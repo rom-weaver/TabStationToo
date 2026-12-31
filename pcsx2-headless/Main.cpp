@@ -46,6 +46,7 @@
 #include "pcsx2/SIO/Pad/Pad.h"
 #include "pcsx2/PerformanceMetrics.h"
 #include "pcsx2/VMManager.h"
+#include "pcsx2/wasm/CodeWrites.h"
 #include "pcsx2/wasm/EEJit.h"
 #include "pcsx2/wasm/IopJit.h"
 #include "pcsx2/wasm/JitHeat.h"
@@ -353,34 +354,34 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 				return false;
 		}
 #ifdef __EMSCRIPTEN__
-		else if (arg == "-vu1jit-fuzz" && has_value)
-			s_vu1jit_fuzz = argv[++i];
-		else if (arg == "-vu1jit-oracle")
-		{
-			VU1Jit::SetOracle(true);
-			s_vu1jit_report = true;
-		}
-		else if (arg == "-vu1jit-lockstep")
-		{
-			VU1Jit::SetLockstep(true);
-			s_vu1jit_report = true;
-		}
-		else if (arg == "-vu0jit-lockstep")
-		{
-			VU0Jit::SetLockstep(true);
-			s_vu1jit_report = true;
-		}
-		else if (arg == "-vu0jit-slices" && has_value)
-			VU1Jit::g_vu0_slices = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
-		else if (arg == "-vu1jit-stats" && has_value)
-		{
-			s_vu1jit_stats_path = argv[++i];
-			VU1Jit::SetStats(true);
-			s_vu1jit_report = true;
-		}
-		else if (arg == "-mtvu-sync")
-			VU1JitHooks::mtvu_sync = true;
-#endif
+			else if (arg == "-vu1jit-fuzz" && has_value)
+				s_vu1jit_fuzz = argv[++i];
+			else if (arg == "-vu1jit-oracle")
+			{
+				VU1Jit::SetOracle(true);
+				s_vu1jit_report = true;
+			}
+			else if (arg == "-vu1jit-lockstep")
+			{
+				VU1Jit::SetLockstep(true);
+				s_vu1jit_report = true;
+			}
+			else if (arg == "-vu0jit-lockstep")
+			{
+				VU0Jit::SetLockstep(true);
+				s_vu1jit_report = true;
+			}
+			else if (arg == "-vu0jit-slices" && has_value)
+				VU1Jit::g_vu0_slices = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
+			else if (arg == "-vu1jit-stats" && has_value)
+			{
+				s_vu1jit_stats_path = argv[++i];
+				VU1Jit::SetStats(true);
+				s_vu1jit_report = true;
+			}
+			else if (arg == "-mtvu-sync")
+				VU1JitHooks::mtvu_sync = true;
+	#endif
 		else if (arg == "-disc-check")
 		{
 			s_disc_check = true;
@@ -426,8 +427,14 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 		}
 		else if (arg == "-eejit-spin" && has_value)
 			EEJit::g_spin = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
+		else if (arg == "-keep-up")
+			KeepUp::g_enabled = true;
+		else if (arg == "-code-guard" && has_value)
+			CodeWrites::g_guard = StringUtil::FromChars<int>(argv[++i]).value_or(1);
 		else if (arg == "-eejit-bg" && has_value)
 			EEJit::g_background = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
+		else if (arg == "-eejit-one" && has_value)
+			EEJit::g_hot_module = StringUtil::FromChars<int>(argv[++i]).value_or(1);
 		else if (arg == "-eejit-ahead" && has_value)
 		{
 			const int ahead = StringUtil::FromChars<int>(argv[++i]).value_or(1);
@@ -488,13 +495,15 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 								 "         [-wav FILE.wav [-wav-realtime [-wav-period FRAMES]]]\n"
 								 "         [-set Section/Key=Value]... [-disc-check [LSN,LSN,...]] [disc image]\n"
 								 "         [-eejit 0|1] [-eejit-link 0|1|2] [-jit-fold-offsets 0|1] [-iopjit 0|1] [-eejit-stats] [-eejit-trace SHIFT[,FROM,TO]] [-eejit-mask BITS]\n"
-								 "         [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
+								 "         [-code-guard 0|1] [-keep-up] [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-one 0|1|2] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
 								 "         [-eejit-hot N[,M[,B]]] [-iopjit-hot N[,M[,B]]] [-jit-budget US] [-jit-compile-stats VSYNCS]\n",
 				argv[0]);
 			std::fprintf(stderr, "  -eejit 0 runs the EE interpreter instead of the EE JIT, -iopjit 0 the IOP interpreter instead of the IOP JIT;\n"
 								 "  -eejit-trace prints EE and IOP state hashes to compare runs.\n"
 								 "  -eejit-link 0 goes back to C++ after every EE block, 2 links blocks as on Safari, without tail calls;\n"
 								 "  -jit-fold-offsets 1 also puts addresses into generated code as on Safari, 0 never.\n"
+								 "  -keep-up lets the game skip pictures while the emulator is behind real time (not with -unlimited).\n"
+								 "  -code-guard 0 makes every compiled block compare its code once a vsync, instead of whole pages.\n"
 								 "  -eejit-spin 0 runs idle loops iteration by iteration instead of skipping to the next event.\n"
 								 "  -eejit-list-out writes the EE JIT's code log (the blocks it compiled) to FILE at the end; -eejit-list\n"
 								 "         uses such a file as the code list: those blocks compile on their first run, and ahead when the\n"
@@ -507,9 +516,9 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 								 "  -jit-compile-stats prints, every VSYNCS vsyncs and at the end, the JITs' compile time: the total and\n"
 								 "         the largest in one vsync, for the EE and IOP JITs (EE thread) and for all JITs.\n");
 #ifdef __EMSCRIPTEN__
-			std::fprintf(stderr, "         [-vu1jit-fuzz SEED:COUNT[:timing|jit|both[:hashes]]] [-vu1jit-oracle] [-vu1jit-lockstep] [-vu0jit-lockstep] [-vu0jit-slices 0|1]\n"
-								 "         [-vu1jit-stats FILE] [-mtvu-sync]\n");
-#endif
+					std::fprintf(stderr, "         [-vu1jit-fuzz SEED:COUNT[:timing|jit|both[:hashes]]] [-vu1jit-oracle] [-vu1jit-lockstep] [-vu0jit-lockstep] [-vu0jit-slices 0|1]\n"
+										 "         [-vu1jit-stats FILE] [-mtvu-sync]\n");
+		#endif
 			std::fprintf(stderr, "  With no disc image the BIOS boots to its menu. -frames 0 runs until stopped.\n");
 			std::fprintf(stderr, "  -elf boots a PS2 executable (always fast boot), with the disc image in the drive if one is given.\n");
 			std::fprintf(stderr, "  The screenshot is requested at vsync N (default: 10 before the end) and shows the next frame.\n");
@@ -531,16 +540,16 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 			std::fprintf(stderr, "  -disc-check reads the listed sectors (negative counts from the end) through the CDVD ISO\n"
 								 "         reader, prints an FNV-1a hash of each 2048-byte sector and exits.\n");
 #ifdef __EMSCRIPTEN__
-			std::fprintf(stderr, "  VU1 JIT (WebAssembly; on by default, off with -set EmuCore/CPU/Recompiler/EnableVU1=false):\n"
-								 "  -vu1jit-fuzz runs random VU1 programs without a BIOS or a VM and exits: 'timing' checks the\n"
-								 "         timing model at every instruction, 'jit' compares the interpreter and the JIT, 'both' does both.\n"
-								 "  -vu1jit-oracle checks the timing model at every VU1 instruction the JIT's dispatcher runs.\n"
-								 "  -vu1jit-lockstep runs every VU1 program on the JIT and on the interpreter and compares them.\n"
-								 "  -vu0jit-lockstep does the same for VU0 micro programs (the VU0 JIT is on by default, off with EnableVU0=false).\n"
-								 "  -vu0jit-slices 0 makes VU0 blocks run only when they fit the EE's slice whole (the interpreter steps the rest).\n"
-								 "  -vu1jit-stats writes per-vsync VU1 statistics (runs, cycles, execute time, PATH1 hash) as CSV.\n"
-								 "  -mtvu-sync makes the EE wait for the VU thread at each check, so whole runs repeat exactly.\n");
-#endif
+					std::fprintf(stderr, "  VU1 JIT (WebAssembly; on by default, off with -set EmuCore/CPU/Recompiler/EnableVU1=false):\n"
+										 "  -vu1jit-fuzz runs random VU1 programs without a BIOS or a VM and exits: 'timing' checks the\n"
+										 "         timing model at every instruction, 'jit' compares the interpreter and the JIT, 'both' does both.\n"
+										 "  -vu1jit-oracle checks the timing model at every VU1 instruction the JIT's dispatcher runs.\n"
+										 "  -vu1jit-lockstep runs every VU1 program on the JIT and on the interpreter and compares them.\n"
+										 "  -vu0jit-lockstep does the same for VU0 micro programs (the VU0 JIT is on by default, off with EnableVU0=false).\n"
+										 "  -vu0jit-slices 0 makes VU0 blocks run only when they fit the EE's slice whole (the interpreter steps the rest).\n"
+										 "  -vu1jit-stats writes per-vsync VU1 statistics (runs, cycles, execute time, PATH1 hash) as CSV.\n"
+										 "  -mtvu-sync makes the EE wait for the VU thread at each check, so whole runs repeat exactly.\n");
+		#endif
 			return false;
 		}
 		else if (!arg.empty() && arg[0] != '-')

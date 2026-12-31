@@ -8,8 +8,8 @@
 // wasm memory, indexed by host address: the stores of generated code, the interpreters' stores (vtlb.cpp,
 // IopMem.cpp) and the DMA channels' writes. A block keeps the non-zero generation its page had when its code was
 // last compared; on entry it compares its code again only when the page's generation differs, and then gives the
-// page a new generation. Every vsync also compares the pages that hold code with copies of them and zeroes the
-// generations of those that changed since the last one, a safety net for a writer that is not tracked.
+// page a new generation. As a safety net for a writer that is not tracked, the pages that hold code are compared with
+// a copy of them, some every vsync (CheckPages()).
 
 #pragma once
 
@@ -40,10 +40,18 @@ namespace CodeWrites
 
 	// The current generation of a host page, after giving it a new one if a write zeroed it.
 	u32 Current(u32 page);
-	// Records that a JIT compiled code from this host page (for NoteAll()).
+	// Records that a JIT compiled code from this host page (for CheckPages()).
 	void AddCodePage(u32 page);
-	// Zeroes the generations of the pages that hold code and changed since the last call (every vsync).
-	void NoteAll();
+	// Makes every JIT's blocks check their code again.
+	void NoteCodePages();
+	// Every vsync, on the EE thread, for up to 128 pages that hold code, in turn: a page that had no tracked write since
+	// its copy was taken must still equal it. One that does not, or that was written, is copied again and gets a new
+	// generation, so its blocks compare their code.
+	void CheckPages();
+	// 1 (default), or 0 to make every block compare its code again once a vsync instead (-code-guard in the headless
+	// runner, for comparisons).
+	extern int g_guard;
+	void PrintStats();
 	// The address of the generation counter, for generated code.
 	u32* Counter();
 
@@ -105,14 +113,15 @@ namespace CodeWrites
 	}
 
 	// After a generated store of at most its alignment: zeroes the generation of the host address on the stack.
+	// With `base` (at a page's start), of the address `base` bytes after it.
 	template <typename F>
-	void EmitNoteWrite(F& f)
+	void EmitNoteWrite(F& f, u32 base = 0)
 	{
 		f.i32_const(12);
 		f.i32_shr_u();
 		f.i32_const(2);
 		f.i32_shl();
 		f.i32_const(0);
-		f.i32_store(static_cast<u32>(reinterpret_cast<uptr>(&g_gen[0])));
+		f.i32_store(static_cast<u32>(reinterpret_cast<uptr>(&g_gen[base >> 12])));
 	}
 } // namespace CodeWrites
