@@ -110,7 +110,7 @@ const HELPERS = `
 
 // A host page with the player in a frame and a card of its own (README "Embedding"). The frame takes this page's
 // address parameters.
-const HOST = `${HELPERS}
+const HOST = `
 	const events = [];
 	addEventListener('message', (e) => events.push(e.data));
 	const card = URL.createObjectURL(new Blob([new Uint8Array(8650752).fill(0xff)]));
@@ -231,13 +231,15 @@ const PART_2 = `(async () => {${HELPERS}
 })()`;
 
 // One tab: it keeps the cards, and has slot 1's card plugged in.
-const EMBED_VISIT = `(async () => {
-	const before = await (async () => {${HELPERS}
-		return remembered();
-	})();${HOST}
+const EMBED_VISIT = `(async () => {${HELPERS}
+	const before = await remembered();${HOST}
+	r['the frame keeps the cards'] = player().PCSX2WebDisc.stats().memcards.owner === true;
 	hostSave('H111');
 	r['a host page gets the save'] = await received('H111');
 	r['a visit for a host page leaves the remembered cards as they were'] = await remembered() === before;
+	hostSave('H444');
+	frame.remove();
+	r['a save right before the frame is removed reaches the host page'] = await received('H444', 500);
 	return r;
 })()`;
 
@@ -248,7 +250,7 @@ const AFTER_EMBED_VISIT = `(async () => {${HELPERS}
 })()`;
 
 // A second tab, while the first one keeps the cards.
-const SECOND_TAB = `(async () => {${HOST}
+const SECOND_TAB = `(async () => {${HELPERS}${HOST}
 	r['the second tab does not keep the cards'] = player().PCSX2WebDisc.stats().memcards.owner === false;
 	const guarded = () => player().PCSX2WebDisc.stats().memcards.unloadGuard;
 	hostSave('H222');
@@ -258,6 +260,16 @@ const SECOND_TAB = `(async () => {${HOST}
 	hostSave('H333');
 	player().dispatchEvent(new Event('pagehide'));
 	r['and at once when the page is left'] = await received('H333', 500);
+	// A disc put into the stopped console: the ready slate says where saves go.
+	player().document.getElementById('btn-stop').click();
+	await until(() => player().document.body.dataset.state === 'stopped', 15000);
+	const iso = new Uint8Array(2048 * 64);
+	iso.set([1, 0x43, 0x44, 0x30, 0x30, 0x31, 1], 16 * 2048);
+	player().PCSX2WebDisc.load(URL.createObjectURL(new Blob([iso])));
+	await until(() => player().document.body.dataset.state === 'ready', 15000);
+	const slate = player().document.querySelector('.slate .fine').textContent;
+	r['its ready slate does not say the host card lasts for this visit only'] =
+		slate.includes('Saves go to host in Card 1.') && !slate.includes('this visit');
 	return r;
 })()`;
 

@@ -4459,7 +4459,7 @@
 			memcards.owner = owner;
 			memcards.otherTab = !owner;
 			if (!owner)
-				pageLog('TabStationToo is open in another tab, which keeps the memory cards: saves in this tab last for this visit only.', 'warn');
+				pageLog('TabStationToo is open in another tab, which keeps the memory cards: this tab’s saves to them last for this visit only.', 'warn');
 			let meta = null;
 			try {
 				meta = await cardTx('meta', 'readonly', (tx) => tx.objectStore('meta').get(CARD_META_KEY));
@@ -5769,9 +5769,11 @@
 
 	// The memory-card line of the disc title card's fine print.
 	function memcardParts() {
-		if (memcards.otherTab)
+		// The host page keeps its card's saves, whatever this browser can store.
+		const hostCardOnly = cards.slots.some(Boolean) && cards.slots.every((id) => !id || cards.list.get(id).host);
+		if (memcards.otherTab && !hostCardOnly)
 			return [DISC_COPY.savesOtherTab];
-		if (memcards.failed || memcards.visitOnly)
+		if ((memcards.failed || memcards.visitOnly) && !hostCardOnly)
 			return [DISC_COPY.savesVisit];
 		if (!cards.loaded)
 			return [];
