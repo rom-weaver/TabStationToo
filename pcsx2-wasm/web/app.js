@@ -9685,7 +9685,7 @@
 	function newStateId() {
 		const bytes = new Uint8Array(6);
 		crypto.getRandomValues(bytes);
-		return 's' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+		return 's' + hex(bytes);
 	}
 
 	// "Today 19:42", "Yesterday 08:10", "12 Oct 21:03" (and the year when it is not this one).
