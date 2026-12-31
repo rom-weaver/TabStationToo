@@ -73,7 +73,17 @@ const HELPERS = `
 		FS.close(stream);
 	};
 	const disk = async () => (await navigator.storage.getDirectory()).getFileHandle('linked.ps2', { create: true });
-	const onDisk = async () => mark(new Uint8Array(await (await (await disk()).getFile()).arrayBuffer()));
+	// The page may replace the file while this reads it, which fails the read: it is then read again.
+	const onDisk = async () => {
+		for (const end = performance.now() + 8000; ; await wait(50)) {
+			try {
+				return mark(new Uint8Array(await (await (await disk()).getFile()).arrayBuffer()));
+			} catch (err) {
+				if (!['NotReadableError', 'NotFoundError'].includes(err.name) || performance.now() > end)
+					throw err;
+			}
+		}
+	};
 	const writeDisk = async (text) => {
 		const bytes = new Uint8Array(8650752).fill(0xff);
 		bytes.set(new TextEncoder().encode(text), MARK_AT);
