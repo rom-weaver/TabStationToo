@@ -4184,10 +4184,12 @@
 	const hasFileAccess = () => typeof window.showSaveFilePicker === 'function' && typeof window.showOpenFilePicker === 'function';
 	const NEW_CARD_TO_FILE = false; // createCard(): link a new card to a file chosen in a save dialog
 
+	const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
 	function newCardId() {
 		const bytes = new Uint8Array(6);
 		crypto.getRandomValues(bytes);
-		return 'c' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+		return 'c' + hex(bytes);
 	}
 
 	function blankCard() {
@@ -4323,9 +4325,9 @@
 
 	// A new card: its record and bytes in one transaction (a quota error leaves neither).
 	async function addCardToLibrary(c, bytes) {
-		if (!memcards.persistent)
-			c.visitBytes = bytes; // no IndexedDB: the card lasts for this visit, in memory
-		if (memcards.owner && memcards.persistent) {
+		if (!memcards.owner || !memcards.persistent) {
+			c.visitBytes = bytes; // not stored (another tab keeps the cards, or no IndexedDB): it lasts for this visit
+		} else {
 			await cardTx(['cards', 'bytes'], 'readwrite', (tx) => {
 				tx.objectStore('cards').put(cardRecordForDb(c));
 				tx.objectStore('bytes').put(bytes, c.id);
@@ -4820,7 +4822,7 @@
 		saveCardMeta();
 		if (cards.fsReady) {
 			writeCardFile(id, bytes);
-			if (c.visitBytes && memcards.persistent && !c.host) {
+			if (c.visitBytes && memcards.owner && memcards.persistent && !c.host) {
 				// The browser does not have these saves yet: they are copied like a game's.
 				c.visitBytes = null;
 				onMemcardWrite(cardPath(id));
@@ -5213,10 +5215,17 @@
 		return '';
 	}
 
-	// Plugs a card into a slot in place of any card there, which stays in the library.
+	// Plugs a card into a slot, replacing any card there. The old card stays in the library.
 	async function replaceCard(slot, id) {
 		if (cards.slots[slot] === id)
 			return '';
+		// A card that cannot be loaded must not cost the slot the card it has.
+		const bytes = await readCardBytes(id).catch((err) => {
+			pageLog(`Could not load the card ${cards.list.get(id).name}: ${errorText(err)}`, 'warn');
+			return null;
+		});
+		if (!bytes)
+			return CARD_COPY.unreadable;
 		if (slotOf(id) >= 0)
 			await unplugCard(slotOf(id));
 		if (cards.slots[slot])
@@ -5224,14 +5233,13 @@
 		return (await plugCard(slot, id)) || '';
 	}
 
-	// The ?card= card, in slot 1. A later visit with the same name and file plugs in the card the first one added,
-	// with its saves.
+	// The ?card= card, in slot 1. A repeat visit with the same name and file reuses that card and its saves.
 	async function plugUrlCard(file) {
 		const { bytes, problem } = await readCardImage(file);
 		if (problem)
 			return problem;
 		const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-		const urlImport = `${file.name}\n${Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+		const urlImport = `${file.name}\n${hex(digest)}`;
 		let c = [...cards.list.values()].find((card) => card.urlImport === urlImport);
 		if (!c) {
 			c = newFileCard(file, { urlImport });

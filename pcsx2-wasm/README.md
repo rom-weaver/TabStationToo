@@ -281,7 +281,7 @@ node tools/wasm/pad-test.mjs --bios-dir DIR --bios FILE   # [--root build-wasm/b
 - no save is lost when the browser cannot store the card;
 - a host page gets the saves of its card, also from a second tab;
 - the remembered cards do not change in a host page's visit;
-- a `?card=` card takes slot 1 from the card there, and a repeat visit adds no duplicate;
+- a `?card=` card takes slot 1 from the card there, and a repeat visit with the same name and file adds no duplicate;
 - a disc dropped on the page changes the disc of a running game.
 
 `tools/wasm/wheel-test.mjs` (the same arguments, and `--shots DIR`) checks the racing wheels on the USB ports with a mocked
@@ -586,7 +586,7 @@ cross-origin isolated too, and the frame needs `allow="autoplay; fullscreen; gam
 | `?embed=1` | Inside a frame only: shows the picture alone, as large as fits the frame (`embed.css`), with the slate's messages over it, and posts card copies to the host page (below) |
 | `?disc=<url>` | As in [Automated runs](#automated-runs); a `blob:` URL that the host page made works too |
 | `?discname=<name>` | The disc's file name, for an address without one (a `blob:` URL), so `.chd`, `.cso`, `.zso` and `.gz` images are recognised by their extension |
-| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site, a `blob:` URL too, plugged into slot 1 in place of any card there; the queued boot waits for it. It is kept in the card library, where a later visit with the same name and file finds it again with its saves (a changed file becomes a new card), or with `?embed=1` in memory only, for the host page to keep. Where the browser can store cards, slot 1's earlier card comes back on the next visit without `?card=` |
+| `?card=<url>` | A `.ps2` card image (8 MB with ECC) from this site or a `blob:` URL. It plugs into slot 1, replacing any card there. The queued boot waits for it. It is kept in the card library. A later visit with the same name and file finds it again, with its saves. A changed file becomes a new card. With `?embed=1`, it stays in memory only, for the host page to keep. |
 | `?cardname=<name>` | The card's name, for an address without a file name |
 
 An embedded page posts to its host page (same origin only) whether the `?card=` card is plugged in. It posts the
