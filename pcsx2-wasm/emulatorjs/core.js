@@ -13,6 +13,8 @@
 //   disc: a Blob to read the disc from in pieces. EJS_gameUrl then only has to answer with a placeholder.
 //   waitForCard: true when the page writes a memory card to getSaveFilePath() and calls loadSaveFiles() after
 //     the "start" event. The game then boots once, with that card, instead of being reset for it.
+//   logLevel: 'info', 'dev' (the default) or 'debug': how much the emulator prints. PCSX2 prints most of its warnings
+//     and errors as information, so 'info' is the least that still says why a game fails.
 
 (function () {
 	'use strict';
@@ -33,6 +35,7 @@
 		'tabstationtoo-internal_resolution': { '1x': 1, '2x': 2 },
 		'tabstationtoo-cpu_speed': { '100%': 0, '75%': -1, '60%': -2, '50%': -3 },
 	};
+	const LOG_LEVELS = { info: 3, dev: 4, debug: 5 }; // PCSX2's LOGLEVEL numbers
 	// EmulatorJS settings that need RetroArch features this core does not have.
 	const HIDDEN_SETTINGS = ['fastForward', 'ff-ratio', 'slowMotion', 'sm-ratio', 'rewindEnabled', 'rewind-granularity',
 		'vsync', 'videoRotation', 'shader', 'save-state-slot', 'save-state-location'];
@@ -437,6 +440,7 @@
 			...options,
 			// PCSX2's main() starts its threads and waits for a boot; EmulatorJS's callMain() is that boot.
 			noInitialRun: false,
+			arguments: LOG_LEVELS[host.logLevel] ? ['-log-level', String(LOG_LEVELS[host.logLevel])] : [],
 			canvas: undefined,
 			callbacks: options.callbacks,
 			tstFramePort: onFramePort,

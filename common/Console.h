@@ -191,6 +191,12 @@ extern ConsoleLogWriter<LOGLEVEL_DEBUG> DbgConWriter;
 #define DbgCon DbgConWriter
 #define DEBUG_LOG(...) Log::Write(LOGLEVEL_TRACE, Color_Gray, __VA_ARGS__)
 #define TRACE_LOG(...) Log::Write(LOGLEVEL_TRACE, Color_Blue, __VA_ARGS__)
+#elif defined(__EMSCRIPTEN__)
+// A web page has no debug build to switch to, so its release build has these lines too. The level decides.
+extern ConsoleLogWriter<LOGLEVEL_DEBUG> DbgConWriter;
+#define DbgCon (Log::GetMaxLevel() < LOGLEVEL_DEBUG) ? (void)0 : DbgConWriter
+#define DEBUG_LOG(...) (void)0
+#define TRACE_LOG(...) (void)0
 #else
 extern NullLogWriter DbgConWriter;
 #define DbgCon 0 && DbgConWriter

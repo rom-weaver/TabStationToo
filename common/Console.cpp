@@ -24,7 +24,7 @@ using namespace std::string_view_literals;
 ConsoleLogWriter<LOGLEVEL_INFO> Console;
 ConsoleLogWriter<LOGLEVEL_DEV> DevCon;
 
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(__EMSCRIPTEN__)
 ConsoleLogWriter<LOGLEVEL_DEBUG> DbgConWriter;
 #else
 NullLogWriter DbgConWriter;
