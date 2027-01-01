@@ -7,17 +7,20 @@
 #
 # In rom-weaver/TabStationToo it builds rom-weaver-embed instead, and the release job publishes the
 # emulator files as a prerelease. On emulatorjs-core the prerelease holds the EmulatorJS core instead
-# (pcsx2-wasm/emulatorjs), which rom-weaver's vendor/emulatorjs.lock.json pins.
+# (pcsx2-wasm/emulatorjs), which rom-weaver's vendor/emulatorjs.lock.json pins. There every push
+# publishes a prerelease, and running the workflow by hand publishes a numbered release.
 
 name: Pages
 
 on:
   push:
     branches: [wasm, rom-weaver-embed, emulatorjs-core]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
   workflow_dispatch:
+    inputs:
+      version:
+        description: Only on emulatorjs-core, a version such as 0.1.0. Leave empty for the next patch version.
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -43,9 +46,10 @@ jobs:
     permissions:
       contents: read
     # A newer push replaces a build that is still running; deploys queue separately below.
+    # On emulatorjs-core every push publishes a release, so each commit has its own group.
     concurrency:
-      group: pages-build
-      cancel-in-progress: true
+      group: pages-build${{ github.ref == 'refs/heads/emulatorjs-core' && format('-{0}', github.sha) || '' }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/emulatorjs-core' }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -237,20 +241,43 @@ jobs:
       - name: Pack the core
         run: node pcsx2-wasm/emulatorjs/pack.mjs --build emulator-files --web pcsx2-wasm/web --out core
 
-      # One prerelease per commit; a rerun keeps the release that exists.
-      - name: Publish a prerelease
+      # A push publishes one prerelease per commit; a rerun keeps the release that exists.
+      # A run by hand publishes the next numbered release and never replaces an existing one.
+      - name: Publish the release
         working-directory: core
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
         run: |
-          tag="emulatorjs-core-${GITHUB_SHA::7}"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "$tag exists already."
-            exit 0
+          prefix=emulatorjs-v
+          pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$prefix" --jq '.[].ref')
+          last=$(sed "s|^refs/tags/$prefix||" <<<"$tags" | grep -E "$pattern" | sort -V | tail -n 1 || true)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag="emulatorjs-core-${GITHUB_SHA::7}"
+            title="EmulatorJS core ${GITHUB_SHA::7}"
+            kind=--prerelease
+            if gh release view "$tag" > /dev/null 2>&1; then
+              echo "$tag exists already."
+              exit 0
+            fi
+          else
+            if [ -z "$VERSION" ]; then
+              VERSION=0.1.0
+              [ -z "$last" ] || VERSION="${last%.*}.$((${last##*.} + 1))"
+            fi
+            [[ "$VERSION" =~ $pattern ]] || { echo "::error::Invalid version: $VERSION"; exit 1; }
+            tag="$prefix$VERSION"
+            title="EmulatorJS core $VERSION"
+            kind=--latest
+            if grep -qxF "refs/tags/$tag" <<<"$tags"; then
+              echo "::error::$tag exists already; published files are never replaced"
+              exit 1
+            fi
           fi
           mv reports/tabstationtoo.json tabstationtoo.json
           sha256sum tabstationtoo* | tee SHA256SUMS
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "EmulatorJS core ${GITHUB_SHA::7}" \
+          gh release create "$tag" --target "$GITHUB_SHA" "$kind" --title "$title" \
             --notes "PCSX2 as an EmulatorJS 4.2.3 core, built by the Pages workflow from ${GITHUB_SHA::7} on emulatorjs-core, with Emscripten $EMSCRIPTEN_VERSION." \
             tabstationtoo* SHA256SUMS
