@@ -8,7 +8,8 @@
 # In rom-weaver/TabStationToo it builds rom-weaver-embed instead, and the release job publishes the
 # emulator files as a prerelease. On emulatorjs-core the prerelease holds the EmulatorJS core instead
 # (pcsx2-wasm/emulatorjs), which rom-weaver's vendor/emulatorjs.lock.json pins. There every push
-# publishes a prerelease, and running the workflow by hand publishes a numbered release.
+# publishes a prerelease, <PCSX2 version>-nightly.<commit>, and running the workflow by hand publishes
+# a numbered release, <PCSX2 version>-rw.<number>. The version is the newest PCSX2 tag in the history.
 
 name: Pages
 
@@ -17,8 +18,8 @@ on:
     branches: [wasm, rom-weaver-embed, emulatorjs-core]
   workflow_dispatch:
     inputs:
-      version:
-        description: Only on emulatorjs-core, a version such as 0.1.0. Leave empty for the next patch version.
+      number:
+        description: Only on emulatorjs-core, the N in <PCSX2 version>-rw.N. Leave empty for the next one.
         required: false
         default: ""
 
@@ -248,28 +249,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
+          NUMBER: ${{ inputs.number }}
         run: |
-          prefix=emulatorjs-v
-          pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
-          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$prefix" --jq '.[].ref')
-          last=$(sed "s|^refs/tags/$prefix||" <<<"$tags" | grep -E "$pattern" | sort -V | tail -n 1 || true)
+          # The newest upstream release in this commit's history is the version the fork is based on.
+          export GIT_DIR="$RUNNER_TEMP/history"
+          git init -q --bare
+          git fetch -q --no-tags --filter=tree:0 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git fetch -q --no-tags --filter=tree:0 "https://github.com/PCSX2/pcsx2.git" 'refs/tags/v*:refs/tags/v*'
+          base=$(git describe --tags --abbrev=0 --exclude '*-*' "$GITHUB_SHA")
+          unset GIT_DIR
           if [ "$GITHUB_EVENT_NAME" = push ]; then
-            tag="emulatorjs-core-${GITHUB_SHA::7}"
-            title="EmulatorJS core ${GITHUB_SHA::7}"
+            tag="$base-nightly.${GITHUB_SHA::7}"
             kind=--prerelease
             if gh release view "$tag" > /dev/null 2>&1; then
               echo "$tag exists already."
               exit 0
             fi
           else
-            if [ -z "$VERSION" ]; then
-              VERSION=0.1.0
-              [ -z "$last" ] || VERSION="${last%.*}.$((${last##*.} + 1))"
+            tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$base-rw." --jq '.[].ref')
+            if [ -z "$NUMBER" ]; then
+              last=$(grep -oE '[0-9]+$' <<<"$tags" | sort -n | tail -n 1 || true)
+              NUMBER=$((${last:-0} + 1))
             fi
-            [[ "$VERSION" =~ $pattern ]] || { echo "::error::Invalid version: $VERSION"; exit 1; }
-            tag="$prefix$VERSION"
-            title="EmulatorJS core $VERSION"
+            [[ "$NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid release number: $NUMBER"; exit 1; }
+            tag="$base-rw.$NUMBER"
             kind=--latest
             if grep -qxF "refs/tags/$tag" <<<"$tags"; then
               echo "::error::$tag exists already; published files are never replaced"
@@ -278,6 +281,6 @@ jobs:
           fi
           mv reports/tabstationtoo.json tabstationtoo.json
           sha256sum tabstationtoo* | tee SHA256SUMS
-          gh release create "$tag" --target "$GITHUB_SHA" "$kind" --title "$title" \
-            --notes "PCSX2 as an EmulatorJS 4.2.3 core, built by the Pages workflow from ${GITHUB_SHA::7} on emulatorjs-core, with Emscripten $EMSCRIPTEN_VERSION." \
+          gh release create "$tag" --target "$GITHUB_SHA" "$kind" --title "TabStationToo $tag" \
+            --notes "PCSX2 ${base} as an EmulatorJS 4.2.3 core, built by the Pages workflow from ${GITHUB_SHA::7} on emulatorjs-core, with Emscripten $EMSCRIPTEN_VERSION." \
             tabstationtoo* SHA256SUMS
