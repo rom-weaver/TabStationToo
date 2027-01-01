@@ -1695,6 +1695,14 @@ static void ParseArguments(int argc, char* argv[])
 			// Tests: "0" runs the IOP interpreter instead of the IOP JIT.
 			IopJit::g_mode = (std::string_view(argv[++i]) != "0") ? 1 : 0;
 		}
+		else if (arg == "-log-level" && has_value)
+		{
+			// How much the emulator prints: 3 information (Console's warnings and errors too), 4 developer lines too (the
+			// default), 5 debug lines too.
+			const int level = std::atoi(argv[++i]);
+			if (level >= LOGLEVEL_INFO && level <= LOGLEVEL_DEBUG)
+				Log::SetConsoleOutputLevel(static_cast<LOGLEVEL>(level));
+		}
 		else if (arg == "-unlimited")
 		{
 			s_start_unlimited = true;
